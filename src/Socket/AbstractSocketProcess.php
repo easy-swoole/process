@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace EasySwoole\Process\Socket;
 
 use EasySwoole\Process\AbstractProcess;
-use LogicException;
 use RuntimeException;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Socket;
@@ -15,9 +14,9 @@ abstract class AbstractSocketProcess extends AbstractProcess
 {
     private ?Socket $socketServer = null;
 
-    protected function getSocketServer(): Socket
+    protected function getSocketServer(): ?Socket
     {
-        return $this->socketServer ?? throw new LogicException('The process is not listening.');
+        return $this->socketServer;
     }
 
     protected function onListenReady(): void
@@ -63,6 +62,7 @@ abstract class AbstractSocketProcess extends AbstractProcess
             } elseif (Coroutine::create($this->acceptInCoroutine(...), $client) === false) {
                 throw new RuntimeException('Failed to create a connection coroutine.');
             }
+            // 避免监听协程在等待下一次 accept() 时仍持有上一连接的引用。
             unset($client);
         }
     }

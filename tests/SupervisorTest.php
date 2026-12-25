@@ -307,16 +307,13 @@ final class SupervisorTest extends ProcessTestCase
         }
     }
 
-    public function testLastExitCannotReenterAndCallbackCanClose(): void
+    public function testShutdownInLastExitCallbackPreventsPendingRestart(): void
     {
         $r = new ProcessRegistry();
         $r->addProcess($this->idle($this->config('0')));
         $s = new ProcessSupervisor($r);
         $s->onProcessExit(function () use ($s): bool {
             self::assertFalse($s->hasChildren());
-            $this->throws(LogicException::class, fn() => $s->wait(false));
-            $this->throws(LogicException::class, fn() => $s->wait());
-            $this->throws(LogicException::class, fn() => $s->startProcess('0'));
             $s->shutdown();
             return true;
         })->start();
@@ -329,7 +326,7 @@ final class SupervisorTest extends ProcessTestCase
         }
     }
 
-    public function testCallbackExceptionReleasesDecisionAndDoesNotRestart(): void
+    public function testCallbackExceptionCancelsRestartAndAllowsLaterManualStart(): void
     {
         $r = new ProcessRegistry();
         $r->addProcess($this->idle($this->config('a')));
@@ -337,7 +334,7 @@ final class SupervisorTest extends ProcessTestCase
         $failure = new RuntimeException('exit callback');
         $s->onProcessExit(static fn() => throw $failure)->start();
         try {
-            $s->kill('a');
+            self::assertTrue($s->restart('a'));
             self::assertSame($failure, $this->throws(RuntimeException::class, fn() => $s->wait()));
             self::assertFalse($s->hasChildren());
             $s->onProcessExit(null);
@@ -389,8 +386,7 @@ final class SupervisorTest extends ProcessTestCase
     public function testShutdownContinuesAfterSignalFailureAndRetriesOnlyTheFailedTarget(): void
     {
         [$error, $first, $signals, $exits, $pending] = $this->scriptedSupervisor('shutdown');
-        self::assertStringContainsString('consumer', $error);
-        self::assertStringContainsString('1003', $error);
+        self::assertStringContainsString('[consumer] [' . AbstractProcess::class . '@anonymous] PID 1003', $error);
         self::assertSame([[1003, SIGTERM], [1006, SIGTERM]], $first);
         self::assertSame([...$first, [1003, SIGTERM]], $signals);
         self::assertSame([1003, 1006], $exits);
@@ -514,7 +510,7 @@ final class SupervisorTest extends ProcessTestCase
         $s = new ProcessSupervisor($r);
         try {
             $error = $this->throws(RuntimeException::class, fn() => $s->start());
-            self::assertStringContainsString('[b]', $error->getMessage());
+            self::assertStringContainsString('[b] [' . get_debug_type($failed) . ']', $error->getMessage());
             self::assertTrue($s->hasChildren());
             self::assertFalse($s->stop('c'));
             self::assertGreaterThan(0, $s->startProcess('c'));

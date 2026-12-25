@@ -6,6 +6,7 @@ namespace EasySwoole\Process\Tests;
 
 use EasySwoole\Process\AbstractProcess;
 use EasySwoole\Process\Exception\ProcessException;
+use EasySwoole\Process\Internal\ProcessSource;
 use EasySwoole\Process\PipeType;
 use EasySwoole\Process\ProcessRegistry;
 use EasySwoole\Process\ProcessReporter;
@@ -64,12 +65,66 @@ final class LifecycleTest extends ProcessTestCase
             });
             self::assertSame(2, $closed->get());
             foreach ($r->getProcessInfoList() as $row) {
+                self::assertSame(ProcessSource::CUSTOM->value, $this->rawTable($r)->get($row['processId'], 'source'));
                 self::assertSame(1, $row['generation']);
                 self::assertNotNull($row['shutdownAt']);
             }
         } finally {
             $this->finish($s);
         }
+    }
+
+    public function testManagedEntryResetsInheritedPeakBeforeFirstHeartbeatOnEachStart(): void
+    {
+        $registry = new ProcessRegistry(32);
+        $process = new class($this->config('managed')) extends AbstractProcess {
+            protected function run(mixed $arg): void
+            {
+                Timer::clearAll(); // Keep only the first heartbeat for this generation.
+            }
+        };
+        $supervisor = new ProcessSupervisor($registry->addProcess($process));
+        $buffer = str_repeat('x', 8 * 1024 * 1024);
+        unset($buffer);
+        $parentPeak = memory_get_peak_usage(true);
+
+        try {
+            $supervisor->start();
+            foreach ([1, 2] as $generation) {
+                $this->eventually(fn() => $supervisor->wait(false));
+                $row = $registry->getProcessInfo('managed');
+                self::assertSame($generation, $row['generation']);
+                self::assertNotNull($row['lastHeartbeatAt']);
+                self::assertNull($row['lastHeartbeatDelayMs']);
+                self::assertGreaterThanOrEqual($row['memoryUsage'], $row['memoryPeakUsage']);
+                self::assertLessThan($parentPeak, $row['memoryPeakUsage']);
+                if ($generation === 1) {
+                    $supervisor->startProcess('managed');
+                }
+            }
+            self::assertGreaterThanOrEqual($parentPeak, memory_get_peak_usage(true));
+        } finally {
+            $this->finish($supervisor);
+        }
+    }
+
+    public function testUnboundEntryAndManualRegistrationPreservePeak(): void
+    {
+        $registry = new ProcessRegistry(32);
+        $process = new class($this->config('free')->setArg($registry)) extends AbstractProcess {
+            protected function run(mixed $arg): void
+            {
+                $reporter = $arg->registerCurrent('manual', 'manual', 'jobs');
+                $reporter->heartBeat();
+                $reporter->shutdown();
+            }
+        };
+        $buffer = str_repeat('x', 8 * 1024 * 1024);
+        unset($buffer);
+        $parentPeak = memory_get_peak_usage(true);
+        $exit = $this->reap($process->getSwooleProcess()->start());
+        self::assertSame(0, $exit['code']);
+        self::assertGreaterThanOrEqual($parentPeak, $registry->getProcessInfo('manual')['memoryPeakUsage']);
     }
 
     public function testShutdownStillNotifiesAfterHeartbeatTimerWasCleared(): void
@@ -98,19 +153,27 @@ final class LifecycleTest extends ProcessTestCase
         }
     }
 
-    public function testNestedForkDoesNotRunOuterShutdownHook(): void
+    public function testNestedForkReportsIndependentlyWithoutRunningOuterShutdownHook(): void
     {
+        $registry = new ProcessRegistry();
         $reaped = new Atomic();
         $closed = new Atomic();
-        $config = $this->config('outer')->setEnableCoroutine(false)->setArg([$reaped, $closed]);
+        $config = $this->config('outer')->setEnableCoroutine(false)->setArg([$reaped, $closed, $registry]);
         $outer = new class($config) extends AbstractProcess {
             protected function run(mixed $arg): void
             {
-                $child = new Process(static function (): void {}, false, 0);
+                $registry = $arg[2];
+                $child = new Process(static function () use ($registry): void {
+                    $reporter = $registry->registerCurrent('outer/job/0', 'job', 'jobs');
+                    $reporter->heartBeat();
+                    usleep(ProcessReporter::HEARTBEAT_INTERVAL_MS * 1000);
+                    $reporter->heartBeat();
+                    $reporter->shutdown();
+                }, false, 0);
                 $pid = $child->start();
                 $exit = Process::wait();
                 if ($exit !== false && $exit['pid'] === $pid && $exit['code'] === 0 && $exit['signal'] === 0) {
-                    $arg[0]->set(1);
+                    $arg[0]->set($pid);
                 }
             }
 
@@ -119,13 +182,20 @@ final class LifecycleTest extends ProcessTestCase
                 $this->getConfig()->getArg()[1]->add();
             }
         };
-        $registry = (new ProcessRegistry())->addProcess($outer);
-        $supervisor = new ProcessSupervisor($registry);
+        $supervisor = new ProcessSupervisor($registry->addProcess($outer));
         $supervisor->start();
         try {
-            $this->eventually(fn() => $reaped->get() === 1);
+            $this->eventually(fn() => $reaped->get() > 0);
+            $parent = $registry->getProcessInfo('outer');
+            $job = $registry->getProcessInfo('outer/job/0');
+            self::assertSame($reaped->get(), $job['pid']);
+            self::assertSame(function_exists('posix_getppid') ? $parent['pid'] : null, $job['parentPid']);
+            self::assertNotNull($job['lastHeartbeatAt']);
+            self::assertNotNull($job['lastHeartbeatDelayMs']);
+            self::assertNotNull($job['shutdownAt']);
+            self::assertNull($registry->getProcess('outer/job/0'));
             self::assertSame(0, $closed->get());
-            self::assertNull($registry->getProcessInfo('outer')['shutdownAt']);
+            self::assertNull($parent['shutdownAt']);
             $supervisor->shutdown();
             $this->eventually(fn() => $supervisor->wait(false));
             self::assertSame(1, $closed->get());
@@ -352,8 +422,8 @@ final class LifecycleTest extends ProcessTestCase
             public function registerProcess(AbstractProcess $process): ProcessReporter
             {
                 $reporter = parent::registerProcess($process);
-                // Simulate a damaged row after successful registration, before the first beat.
-                $this->raw->set('broken', ['pid' => 0]);
+                // Simulate a missing row after successful registration, before the first beat.
+                $this->raw->del('broken');
                 return $reporter;
             }
         };
@@ -384,7 +454,7 @@ final class LifecycleTest extends ProcessTestCase
         try {
             $s->start();
             $this->eventually(fn() => $s->wait(false));
-            self::assertSame(1, $registry->raw->get('broken', 'generation'));
+            self::assertNull($registry->getProcessInfo('broken'));
             self::assertSame(0, $runs->get());
             self::assertSame(2, $errors->get());
             self::assertSame(1, $stops->get());

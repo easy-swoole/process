@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace EasySwoole\Process\Socket;
 
 use EasySwoole\Process\ProcessConfig;
-use InvalidArgumentException;
 
 class TcpProcessConfig extends ProcessConfig
 {
@@ -40,14 +39,6 @@ class TcpProcessConfig extends ProcessConfig
     public function isReusePort(): bool
     {
         return $this->reusePort;
-    }
-
-    public function setEnableCoroutine(bool $enabled): static
-    {
-        if (!$enabled) {
-            throw new InvalidArgumentException('Socket processes require coroutines.');
-        }
-        return parent::setEnableCoroutine(true);
     }
 
     public function setBacklog(int $backlog): static

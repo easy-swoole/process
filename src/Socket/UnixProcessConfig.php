@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace EasySwoole\Process\Socket;
 
 use EasySwoole\Process\ProcessConfig;
-use InvalidArgumentException;
 
 class UnixProcessConfig extends ProcessConfig
 {
@@ -20,14 +19,6 @@ class UnixProcessConfig extends ProcessConfig
     public function getSocketFile(): string
     {
         return $this->socketFile;
-    }
-
-    public function setEnableCoroutine(bool $enabled): static
-    {
-        if (!$enabled) {
-            throw new InvalidArgumentException('Socket processes require coroutines.');
-        }
-        return parent::setEnableCoroutine(true);
     }
 
     public function setBacklog(int $backlog): static

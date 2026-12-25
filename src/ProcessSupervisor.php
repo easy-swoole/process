@@ -17,7 +17,6 @@ class ProcessSupervisor
     private ?int $ownerPid = null;
     private bool $closing = false;
     private ?Closure $exitCallback = null;
-    private ?string $deciding = null;
 
     /** @var array<array-key, array{pid:int, intent:?ProcessIntent}> */
     private array $children = [];
@@ -57,9 +56,6 @@ class ProcessSupervisor
     public function wait(bool $blocking = true): bool
     {
         $this->requireOwner();
-        if ($this->deciding !== null) {
-            throw new LogicException('Cannot re-enter wait() from an exit callback.');
-        }
         while ($this->children) {
             $exit = Process::wait($blocking);
             if ($exit === false) {
@@ -75,14 +71,9 @@ class ProcessSupervisor
             $intent = $this->children[$id]['intent'];
             unset($this->keys[$pid], $this->children[$id]);
 
-            $this->deciding = $id;
-            try {
-                $restart = $this->exitCallback !== null && ($this->exitCallback)(
-                    $this->definition($id), $pid, $exit['code'], $exit['signal']
-                ) === true;
-            } finally {
-                $this->deciding = null;
-            }
+            $restart = $this->exitCallback !== null && ($this->exitCallback)(
+                $this->definition($id), $pid, $exit['code'], $exit['signal']
+            ) === true;
             if (!$this->closing && ($intent === ProcessIntent::RESTART || ($intent === null && $restart))) {
                 $this->startProcess($id);
             }
@@ -114,8 +105,8 @@ class ProcessSupervisor
     {
         $this->requireOwner();
         $process = $this->definition($processId);
-        if ($this->closing || $this->deciding === $processId || isset($this->children[$processId])) {
-            throw new LogicException("Cannot start [$processId] during shutdown, execution or exit handling.");
+        if ($this->closing || isset($this->children[$processId])) {
+            throw new LogicException("Cannot start [$processId] during shutdown or while its previous PID is still supervised.");
         }
         return $this->launch($processId, $process);
     }
@@ -155,8 +146,9 @@ class ProcessSupervisor
     private function launch(string $processId, AbstractProcess $process): int
     {
         $pid = $process->getSwooleProcess()->start();
-        if (!is_int($pid) || $pid <= 0) {
-            throw new RuntimeException("Process::start() failed for [$processId] [" . $process::class . '].');
+        if ($pid === false) {
+            $class = get_debug_type($process);
+            throw new RuntimeException("Process::start() failed for [$processId] [$class].");
         }
         $this->children[$processId] = ['pid' => $pid, 'intent' => null];
         $this->keys[$pid] = $processId;
@@ -185,8 +177,8 @@ class ProcessSupervisor
             $pid = $this->children[$id]['pid'];
             $signal = $intent === ProcessIntent::KILL ? SIGKILL : SIGTERM;
             if (!Process::kill($pid, $signal)) {
-                $process = $this->definition($id);
-                throw new RuntimeException("Failed to send signal $signal to [$id] [" . $process::class . "] PID $pid.");
+                $class = get_debug_type($this->definition($id));
+                throw new RuntimeException("Failed to send signal $signal to [$id] [$class] PID $pid.");
             }
         }
         $this->children[$id]['intent'] = $intent;

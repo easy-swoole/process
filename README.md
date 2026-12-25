@@ -12,6 +12,7 @@
 | 进程异常退出后重试 | [retry.php](#retry) | 父进程记录退出结果，异常时最多重试一次 |
 | 给 HTTP 服务添加后台任务 | [server.php](#server) | 刷新页面，看到后台计数器递增 |
 | 观察原生 HTTP Worker | [workers.php](#native-worker) | 查询心跳，比较重载前后的 PID 和代次 |
+| 观测孙进程 | [grandchild.php](#grandchild) | 主进程读到孙进程的心跳，每个进程各自回收它启动的子进程 |
 
 **按需查阅**　[配置项](#options) · [停止与重启](#supervisor) · [运行信息](#monitor) · [Pipe 与 Socket](#more) · [常见问题](#faq)
 
@@ -299,7 +300,7 @@ php clocks.php
 | `setProcessName('demo-clock')` | 注册前必填 | 最多 256 字节，用于展示和设置进程标题，可重复 |
 | `setProcessGroup('clocks')` | 注册前必填 | 最多 128 字节，用于归类 |
 | `setArg($value)` | 传递启动参数 | 默认 `null`，在 `run($arg)` 中接收 |
-| `setEnableCoroutine(true)` | 控制协程环境 | 默认开启。TCP 和 Unix Socket 服务必须开启 |
+| `setEnableCoroutine(true)` | 控制协程环境 | 默认开启。TCP 和 Unix Socket 服务必须保持开启。需要串行处理连接时，用 `setAsyncCallback(false)` |
 | `setPipeType(...)` | 进程间通信 | 默认关闭，见 [Pipe 用法](#more) |
 
 **先配好，再注册或取句柄。** 一旦 `addProcess()` 或 `getSwooleProcess()` 成功，就不要再修改任何配置，包括名称、分组、启动参数和 Socket 选项。组件不会冻结配置，也不保证修改后的行为。
@@ -543,7 +544,11 @@ print_r($registry->getProcessInfoList());
 | `registeredAt`、`lastHeartbeatAt`、`shutdownAt` | 登记、最近一次心跳、停报的时间 |
 | `lastHeartbeatDelayMs`、`maxHeartbeatDelayMs` | 最近一次延迟、最大延迟，单位为毫秒 |
 | `maxHeartbeatDelayAt` | 首次出现最大延迟的时间 |
-| `memoryUsage`、`memoryPeakUsage` | PHP 内存用量和峰值，单位为字节 |
+| `memoryUsage`、`memoryPeakUsage` | PHP 内存管理器当前保留的内存和峰值，单位为字节 |
+
+两个内存值都包含 PHP 留作复用的空闲空间。释放变量后，`memoryUsage` 可能暂时不变。它和系统工具显示的进程常驻内存（RSS）统计范围不同。
+
+受管自定义进程每次启动时都会在登记前调用一次 `memory_reset_peak_usage()`，从当前用量开始统计，避免带入父进程的历史峰值。原生 Worker、业务创建的孙进程和未绑定注册器的进程可自行选择统计起点。后续手动重置也会改变上报的峰值。
 
 时间字段都是 Unix 毫秒时间戳。用 `date('H:i:s', intdiv($info['registeredAt'], 1000))` 可以把登记时间转成时分秒。
 
@@ -599,6 +604,8 @@ $reporter = null;
 $timerId = null;
 
 $startReporting = static function (Server $server, int $workerId) use ($registry, &$reporter, &$timerId) {
+    // 可选。本例从 Worker 启动时统计内存峰值。
+    memory_reset_peak_usage();
     $key = "worker/{$workerId}";
     $reporter = $registry->registerCurrent($key, "http-{$workerId}", 'http');
 
@@ -677,7 +684,8 @@ curl http://127.0.0.1:9502/
         "generation": 1,
         "lastHeartbeatAt": 1798190317770,
         "lastHeartbeatDelayMs": 0,
-        "memoryUsage": 2361928,
+        "memoryUsage": 6291456,
+        "memoryPeakUsage": 8388608,
         "shutdownAt": null
     },
     "worker/1": {
@@ -685,7 +693,8 @@ curl http://127.0.0.1:9502/
         "generation": 1,
         "lastHeartbeatAt": 1798190317770,
         "lastHeartbeatDelayMs": 1,
-        "memoryUsage": 2359104,
+        "memoryUsage": 6291456,
+        "memoryPeakUsage": 6291456,
         "shutdownAt": null
     }
 }
@@ -738,6 +747,136 @@ curl http://127.0.0.1:9502/
 > 查询接口仅用于本机演示。返回值包含 PID 和内存等内部信息，线上请限制管理接口的访问权限。
 
 更多细节见[共用注册器](design.md#example-c)和[新旧 Worker 同时上报时的数据归属](design.md#single-table)。
+
+<a id="grandchild"></a>
+
+### 高级用例 · 孙进程独立登记和上报心跳
+
+主进程启动 `task/0`，再由 `task/0` 创建一个短任务 `task/0/job/0`。主进程可以同时查看两者的心跳。**谁启动子进程，谁负责回收它。**
+
+```text
+主进程（创建 Registry 和 Supervisor）
+└── task/0（组件自动登记和上报）
+    └── task/0/job/0（自行登记和上报，约 1 秒后退出）
+```
+
+在项目根目录新建 `grandchild.php`。此例只创建一张共享表，通过 `setArg()` 把 Registry 交给中间进程。中间进程需要在协程外 fork，因此用普通的 `AbstractProcess` 并设置 `setEnableCoroutine(false)`。
+
+<details>
+<summary>展开 grandchild.php 完整代码</summary>
+
+```php
+<?php
+
+use EasySwoole\Process\AbstractProcess;
+use EasySwoole\Process\ProcessConfig;
+use EasySwoole\Process\ProcessRegistry;
+use EasySwoole\Process\ProcessReporter;
+use EasySwoole\Process\ProcessSupervisor;
+use Swoole\Event;
+use Swoole\Process;
+use Swoole\Timer;
+
+require __DIR__ . '/vendor/autoload.php';
+
+final class TaskProcess extends AbstractProcess
+{
+    protected function run(mixed $arg): void
+    {
+        $registry = $arg;
+        $job = new Process(static function () use ($registry): void {
+            // 孙进程从自己的入口开始统计峰值，用独立的 Key 取得自己的 Reporter。
+            memory_reset_peak_usage();
+            $reporter = $registry->registerCurrent('task/0/job/0', 'demo-job', 'jobs');
+
+            try {
+                if (!$reporter->heartBeat()) {
+                    return;
+                }
+
+                // 首拍后再报 10 次，模拟一个持续约 1 秒的任务。
+                $timer = Timer::tick(
+                    ProcessReporter::HEARTBEAT_INTERVAL_MS,
+                    static function (int $id) use ($reporter): void {
+                        static $ticks = 0;
+                        if (!$reporter->heartBeat() || ++$ticks === 10) {
+                            Timer::clear($id);
+                        }
+                    }
+                );
+                if ($timer === false) {
+                    throw new RuntimeException('孙进程心跳定时器创建失败');
+                }
+                Event::wait();
+            } finally {
+                $reporter->shutdown();
+            }
+        }, false, 0, false);
+
+        if ($job->start() === false) {
+            throw new RuntimeException('孙进程启动失败');
+        }
+
+        // 非阻塞回收，等待期间 task/0 自己的心跳仍可运行。
+        Timer::tick(50, static function (int $id): void {
+            $exit = Process::wait(false);
+            if ($exit !== false) {
+                Timer::clear($id);
+                printf("task/0 已回收孙进程 %d\n", $exit['pid']);
+                Process::kill(getmypid(), SIGTERM);
+            }
+        });
+    }
+}
+
+$registry = new ProcessRegistry();
+$config = (new ProcessConfig('task/0'))
+    ->setProcessName('demo-task')
+    ->setProcessGroup('tasks')
+    ->setEnableCoroutine(false)
+    ->setArg($registry);
+
+$registry->addProcess(new TaskProcess($config));
+$supervisor = new ProcessSupervisor($registry);
+$supervisor->start();
+
+while (!$supervisor->wait(false)) {
+    $job = $registry->getProcessInfo('task/0/job/0');
+    if (isset($job['lastHeartbeatAt'])) {
+        printf("孙进程 %d，最后心跳 %d\n", $job['pid'], $job['lastHeartbeatAt']);
+    }
+    usleep(200_000);
+}
+
+// 主进程已回收 task/0，仍可以查询两条记录。
+foreach ($registry->getProcessInfoList() as $row) {
+    printf("%s  PID=%d  父 PID=%s  停报时间=%s\n",
+        $row['processId'], $row['pid'], $row['parentPid'] ?? '未知', $row['shutdownAt'] ?? '未停报'
+    );
+}
+```
+
+</details>
+
+```bash
+php grandchild.php
+```
+
+下面是一次运行的部分输出。观察同一个孙进程的心跳时间是否持续增加。
+
+```text
+孙进程 14840，最后心跳 1798199233502
+孙进程 14840，最后心跳 1798199233802
+task/0 已回收孙进程 14840
+task/0/job/0  PID=14840  父 PID=14839  停报时间=1798199234400
+task/0  PID=14839  父 PID=14838  停报时间=1798199234451
+```
+
+脚本自动退出前会打印两条记录，顺序可能不同。这里孙进程的父 PID `14839` 对应 `task/0`，记录的是登记时的值。没有 `posix_getppid()` 时示例显示“未知”。
+
+- **共享观测**　孙进程沿用主进程创建的 Registry。另建 Registry 会得到一张新表。继承的父进程 Reporter 也不能代替孙进程上报。
+- **分别管理**　`registerCurrent()` 只登记运行信息。主进程的 Supervisor 只管理 `task/0`，孙进程由 `task/0` 回收。示例演示正常完成，实际业务还要在中间进程提前停机时安排孙进程退出和回收。
+- **独立 Key**　多个并行任务要分配不同的 Key。同一个任务位置重新拉起时可沿用原 Key，登记后代次递增。
 
 <a id="more"></a>
 

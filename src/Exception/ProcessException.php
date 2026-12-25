@@ -25,21 +25,15 @@ class ProcessException extends RuntimeException
         $this->processClass = $process::class;
         $this->pid = getmypid();
 
-        $identity = "Process [$this->processId]";
-        if ($this->processName !== '') {
-            $identity .= " [$this->processName]";
-        }
-        if ($this->processGroup !== '') {
-            $identity .= " [$this->processGroup]";
-        }
-        $code = $previous->getCode();
-        // Anonymous class names contain a NUL that truncates native error output.
-        $class = str_replace("\0", ' ', $this->processClass);
+        $identity = "Process [ID:$this->processId] [Name:$this->processName] [Group:$this->processGroup]";
+        $class = get_debug_type($process);
+        $exception = get_debug_type($previous);
         parent::__construct(
-            "$identity [$class] [PID:$this->pid]\n" . $previous::class . ': ' . $previous->getMessage(),
-            is_int($code) ? $code : 0,
-            $previous
+            message: "$identity [$class] [PID:$this->pid]\n$exception: " . $previous->getMessage(),
+            previous: $previous
         );
+        // Exception 的构造器只接受整数，原始错误码也可能是字符串（如 SQLSTATE）。
+        $this->code = $previous->getCode();
     }
 
     public function getProcessId(): string

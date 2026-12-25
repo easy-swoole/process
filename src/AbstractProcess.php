@@ -87,7 +87,7 @@ abstract class AbstractProcess
         };
         if ($error !== null) {
             $id = $this->config->getProcessId();
-            $class = str_replace("\0", ' ', $this::class);
+            $class = get_debug_type($this);
             throw new InvalidArgumentException("Process [$id] [$class] $error");
         }
     }
@@ -96,6 +96,8 @@ abstract class AbstractProcess
     {
         try {
             if ($this->registry !== null) {
+                // 每次 fork 后从当前用量开始统计，避免首拍沿用父进程的历史峰值。
+                memory_reset_peak_usage();
                 $this->reporter = $this->registry->registerProcess($this);
                 if ($this->reporter->heartBeat()) {
                     $timer = Timer::tick(ProcessReporter::HEARTBEAT_INTERVAL_MS, $this->heartbeatTick(...));
@@ -110,15 +112,8 @@ abstract class AbstractProcess
                 throw new RuntimeException('Failed to register SIGTERM handler.');
             }
             register_shutdown_function($this->cleanup(...));
-            if (!$this->cleaned && $this->config->isEnablePipeEvent()) {
-                $fd = Event::add($process, function () use ($process): void {
-                    try {
-                        $this->onPipeReadable($process);
-                    } catch (Throwable $error) {
-                        $this->dispatchException($error);
-                    }
-                });
-                if ($fd === false) {
+            if ($this->config->isEnablePipeEvent()) {
+                if (Event::add($process, $this->pipeReadable(...)) === false) {
                     throw new RuntimeException('Failed to watch process pipe.');
                 }
                 $this->listening = true;
@@ -135,12 +130,10 @@ abstract class AbstractProcess
             return;
         }
 
-        if (!$this->cleaned) {
-            try {
-                $this->run($this->config->getArg());
-            } catch (Throwable $error) {
-                $this->dispatchException($error);
-            }
+        try {
+            $this->run($this->config->getArg());
+        } catch (Throwable $error) {
+            $this->dispatchException($error);
         }
         if (!$this->config->isEnableCoroutine()) {
             Event::wait();
@@ -154,6 +147,15 @@ abstract class AbstractProcess
                 Timer::clear($timerId);
                 $this->heartbeatTimer = null;
             }
+        } catch (Throwable $error) {
+            $this->dispatchException($error);
+        }
+    }
+
+    private function pipeReadable(Process $process): void
+    {
+        try {
+            $this->onPipeReadable($process);
         } catch (Throwable $error) {
             $this->dispatchException($error);
         }
@@ -178,25 +180,12 @@ abstract class AbstractProcess
         }
         $this->cleaned = true;
         try {
-            try {
-                if ($this->heartbeatTimer !== null) {
-                    Timer::clear($this->heartbeatTimer);
-                }
-            } finally {
-                if ($this->listening && Event::isset($this->process, SWOOLE_EVENT_READ)) {
-                    Event::del($this->process);
-                }
+            if ($this->heartbeatTimer !== null) {
+                Timer::clear($this->heartbeatTimer);
             }
-        } catch (Throwable $error) {
-            $this->dispatchException($error);
-        } finally {
-            $this->notifyShutdown();
-        }
-    }
-
-    private function notifyShutdown(): void
-    {
-        try {
+            if ($this->listening && Event::isset($this->process, SWOOLE_EVENT_READ)) {
+                Event::del($this->process);
+            }
             $this->reporter?->shutdown();
         } catch (Throwable $error) {
             $this->dispatchException($error);

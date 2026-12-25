@@ -30,6 +30,7 @@
 3. **信任 Swoole 原生能力。** 对明确失败的操作直接报告，不尝试恢复、补偿或降级。
 4. **组件必须维护自身的数据一致性。** 包括 Key 唯一性、代次隔离、进程归属和监管关系。
 5. **优先通过结构消除检查。** 能通过职责划分解决的问题，尽量不增加运行时状态和判断。
+6. **组件信任符合约定的调用行为。** 调用方重写方法、修改配置或引入额外的协程调度时，须遵守原有调用约定。违反约定的后果由调用方承担。组件不为此增加防御性检查、状态标记、补偿逻辑或额外抽象。
 
 ## 2. 注册、观测与监管
 
@@ -81,7 +82,9 @@
 
 **所有配置须在注册定义或首次获取原生句柄前完成，以先发生者为准。** `addProcess()` 或 `getSwooleProcess()` 任一成功后，再修改任何配置都属于错误用法。普通进程、TCP 和 Unix 进程遵循同一约定。组件不复制或冻结配置，后续修改造成的后果由调用方承担。
 
-**配置检查时机。** `addProcess()` 检查名称和分组。先注册时，在绑定前检查 Pipe 组合。先取句柄时，在创建句柄前检查。任一操作成功后不再复查 Pipe 组合。TCP 和 Unix 配置在 `setEnableCoroutine(false)` 时直接拒绝关闭协程。绕过 Setter 或重写 Getter 导致的问题由调用方负责。
+**配置检查时机。** `addProcess()` 检查名称和分组。先注册时，在绑定前检查 Pipe 组合。先取句柄时，在创建句柄前检查。任一操作成功后不再复查 Pipe 组合。绕过 Setter 或重写 Getter 导致的问题由调用方负责。
+
+配置 Getter 应同步返回已设置的值。若调用方在读取配置时挂起协程，导致停机清理与入口初始化交错，组件不保证清理后不会继续安装 Pipe 监听或进入 `run()`。
 
 **获取句柄与绑定 Registry 不分先后。** `getSwooleProcess()` 首次调用时创建原生句柄，以后返回同一对象。`addProcess()` 校验并绑定定义，不重建句柄。提前取得句柄时，也应在挂载或启动前完成绑定。调用方不得绕过运行方自行启动已绑定的进程，或将已启动的原生句柄交给 Registry 接管。
 
@@ -91,11 +94,11 @@
 
 业务可以使用同步循环。长时间占用执行线程会延迟心跳、Pipe 和信号回调，开启协程也需要业务让出执行权。组件不另设线程维持心跳，也不保证阻塞期间及时响应停机。
 
-**Pipe、标准流重定向和可读监听默认都关闭。** `setPipeType()` 只接受整型枚举 `PipeType`，默认 `PipeType::NONE`。重定向要求 `PipeType::STREAM`，可读监听允许 `PipeType::STREAM` 或 `PipeType::DGRAM`。重定向与可读监听互斥。每个 Setter 只修改自己的属性，调用顺序不限。组合冲突时抛出 `InvalidArgumentException`，消息包含进程 Key、具体类名和冲突原因。失败不绑定实例、不占用 Key、不创建句柄，允许修正后重试。详见 [Pipe 组合规则](design.md#pipe-setters)。
+**Pipe、标准流重定向和可读监听默认都关闭。** `setPipeType()` 只接受整型枚举 `PipeType`，默认 `PipeType::NONE`。重定向要求 `PipeType::STREAM`，可读监听允许 `PipeType::STREAM` 或 `PipeType::DGRAM`。重定向与可读监听互斥。每个 Setter 只修改自己的属性，调用顺序不限。组合冲突时抛出 `InvalidArgumentException`，消息包含进程 Key、进程类型和冲突原因。失败不绑定实例、不占用 Key、不创建句柄，允许修正后重试。详见 [Pipe 组合规则](design.md#pipe-setters)。
 
 `enablePipeEvent = true` 时，基类负责注册和撤销 Pipe 可读监听，将可读事件交给 `onPipeReadable(Swoole\Process $process): void`。业务负责读取、处理 EOF 和错误，可以提前撤销监听。基类不探测对端状态，也不识别业务替换的监听。替换监听的后果由业务承担。需要自行管理事件时，保持 `enablePipeEvent = false`。详见[监听约定](design.md#pipe-review)。
 
-**受管自定义进程强制心跳。** 子进程进入原生回调后先登记，取得 Reporter 就立即调用一次 `heartBeat()`。首拍成功后按 `ProcessReporter::HEARTBEAT_INTERVAL_MS`（固定 100 ms）创建周期 Timer，再安装信号、退出和可选 Pipe 回调，最后调用 `run($arg)`。信号处理器生效前进程被终止，按意外退出处理，不保证任何进程内清理回调。
+**受管自定义进程强制心跳。** 子进程每次进入原生回调时先调用一次 `memory_reset_peak_usage()`，再登记并立即调用一次 `heartBeat()`。首拍成功后按 `ProcessReporter::HEARTBEAT_INTERVAL_MS`（固定 100 ms）创建周期 Timer，再安装信号、退出和可选 Pipe 回调，最后调用 `run($arg)`。信号处理器生效前进程被终止，按意外退出处理，不保证任何进程内清理回调。
 
 **心跳只用于观测。** 首拍返回 `false` 时跳过 Timer，继续安装回调并调用 `run()`。周期心跳返回 `false` 时只撤销对应 Timer。两者都不触发停机，不干预接单、监听或排空。底层异常按第 3.3 节处理。
 
@@ -105,14 +108,17 @@
 
 `AbstractTcpProcess` 和 `AbstractUnixProcess` 继承 `AbstractSocketProcess`，各自在 `run()` 中创建并绑定 Socket。共同基类负责监听、分发连接和关闭监听。业务继承对应的 TCP 或 Unix 进程类，实现 `onAccept()`。两类服务都允许重写 `run()`，需要内置监听时由业务调用 `parent::run($arg)`。
 
-`TcpProcessConfig` 和 `UnixProcessConfig` 各自直接继承 `ProcessConfig`，独立维护监听参数并要求开启协程。绑定成功后，进程将 Socket、`backlog` 和 `asyncCallback` 传给共同基类。`asyncCallback` 默认 `true`，每个连接使用独立协程执行 `onAccept()`。设为 `false` 时在监听协程内串行执行。
+`TcpProcessConfig` 和 `UnixProcessConfig` 各自直接继承 `ProcessConfig`，独立维护监听参数。TCP 和 Unix 服务都依赖协程，调用方须保持默认的协程设置。组件不拦截 `setEnableCoroutine(false)`，也不自动恢复协程，违规关闭导致的问题由调用方承担。
+
+绑定成功后，进程将 Socket、`backlog` 和 `asyncCallback` 传给共同基类。`asyncCallback` 默认 `true`，每个连接使用独立协程执行 `onAccept()`。设为 `false` 时在监听协程内串行执行。
 
 - 两类服务的 `backlog` 默认 2048。TCP 使用 IP 字面地址，`host` 含冒号时选择 `AF_INET6`，否则选择 `AF_INET`。组件不解析域名，不额外检查地址、端口、路径或 backlog 的合理性。配置按原值传递，底层自行解释参数。原生操作明确失败时报告错误。
 - `accept()` 遇到中断、暂时不可读、连接中止或超时可继续接收。文件描述符、缓冲区或内存耗尽时结束接收循环，异常交给 `onException()`，组件不延迟重试。
-- `getSocketServer(): Socket` 只在监听有效期间返回原生 Socket，未创建或已释放时调用会抛出异常。TCP 的 `reusePort` 默认开启，可显式关闭。端口 `0` 表示动态分配。监听成功后，子类自行调用 `getsockname()` 获取实际地址，配置保留原值。
+- `getSocketServer(): ?Socket` 返回当前持有的原生监听 Socket。监听尚未建立、建立失败或父类清理已清空引用时返回 `null`，由业务自行判断。
+- TCP 的 `reusePort` 默认开启，可显式关闭。端口 `0` 表示动态分配。监听成功后，子类自行调用 `getsockname()` 获取实际地址，配置保留原值。
 - Unix Socket 路径由业务保证独占。启动时只清理该路径上残留的 Socket 文件，拒绝删除普通文件、目录和符号链接。正常关闭交给原生 Socket 释放。组件不探测对端、不更改权限、属主、属组或 `umask`。详见[服务约定](design.md#socket-lifecycle)。
 
-**`onShutDown()` 与 `run()` 相互独立。** 首次进入 `cleanup()` 就安排停机通知，即使 `run()` 尚未调用或仍在执行。信号、初始化异常、自然退出和 PHP 退出兜底共用此入口，每次运行最多通知一次。即使停报抛错，组件也通过 `try/finally` 给关闭钩子和必要清理保留执行机会。
+**`onShutDown()` 与 `run()` 相互独立。** 首次进入 `cleanup()` 就安排停机通知，即使 `run()` 尚未调用或仍在执行。信号、初始化异常、自然退出和 PHP 退出兜底共用此入口，每次运行最多通知一次。组件依次撤销心跳、移除 Pipe 监听、通知 Reporter 停报。任一步抛错时，后续内部步骤跳过，`finally` 仍调用 `onShutDown()`。
 
 - 回调执行时不保证有活跃事件循环或协程上下文。业务自行判断资源是否初始化、当前能否等待，并负责停止接单、撤销自建事件和排空任务。组件只清理自身资源，允许 Timer 和监听已被释放。
 - `AbstractSocketProcess` 在 `onShutDown()` 中先保存监听 Socket 的局部引用，再将属性置空，最后关闭局部引用。被 `close()` 唤醒的 `accept()` 看到空引用时正常结束。`onListenReady()` 或串行 `onAccept()` 恢复后，基类在下一次 `accept()` 前检查监听是否仍存在。覆盖关闭钩子时须调用 `parent::onShutDown()`。业务初始化可能暂停时，业务自行处理停机后是否继续调用 `parent::run()`。
@@ -124,11 +130,15 @@
 
 **首次分发不按异常类型过滤。** 自定义子进程在业务回调中捕获的原始 `Throwable`，包括业务主动抛出的 `ProcessException`，都先交给 `onException(Throwable $throwable): void`。钩子默认重抛，正常返回表示已处理。业务可在 `onAccept()` 内自行隔离单连接错误。未处理的协程异常可能影响整个进程。
 
-**在钩子外层决定是否包装。** 钩子抛出 `ProcessException` 时直接传播同一对象。抛出其他类型时才构造 [ProcessException](design.md#process-exception)，保留 `previous` 和原始整数错误码，非整数错误码使用 `0`。该入口不将钩子抛出的异常再交回钩子。
+**在钩子外层决定是否包装。** 钩子抛出 `ProcessException` 时直接传播同一对象。抛出其他类型时才构造 [ProcessException](design.md#process-exception)，保留原始异常对象作为 `previous`。`getCode()` 原样返回该异常的错误码，整数和字符串均保留原值及类型。该入口不将钩子抛出的异常再交回钩子。
 
 **不同入口之间不对异常对象去重。** 业务自行捕获、转发或重新抛出的异常如果到达另一个独立入口，该入口仍会通知 `onException()`。由此产生的重复通知由业务负责。
 
-**入口准备失败一律中断初始化。** 登记、首拍、Timer 或事件安装抛错时，通知异常钩子并保证进入清理，给 `onShutDown()` 一次执行机会，不调用 `run()`。业务处理后正常返回时，组件不强制非零退出码，也不再制造异常。首拍返回 `false` 仍只跳过 Timer。
+**入口准备失败一律中断初始化。** 重置内存峰值、登记、首拍、Timer 或事件安装抛错时，通知异常钩子并保证进入清理，给 `onShutDown()` 一次执行机会，不调用 `run()`。业务处理后正常返回时，组件不强制非零退出码，也不再制造异常。首拍返回 `false` 仍只跳过 Timer。
+
+`ProcessException` 消息首行依次输出 `[ID:…] [Name:…] [Group:…]`、进程类型和 PID，下一行输出原始异常类型及消息。脱离 Registry 运行时，未设置的名称和分组仍保留 `[Name:]` 和 `[Group:]`，详见[异常消息示例](design.md#process-exception)。
+
+组件构造异常消息时统一用 `get_debug_type()` 显示进程和原始异常的类型。匿名类显示 `@anonymous`，省略文件路径和行号。`ProcessException::getProcessClass()` 保留原始类名，`getPrevious()` 保留原始异常对象。
 
 `ProcessException` 仅用于自定义子进程内部。Registry、Supervisor、Reporter 和内部表均不构造它。参数错误用 `InvalidArgumentException`，重复注册、来源冲突和调用时机错误用 `LogicException`。创建资源、安装事件、挂载、启动、发送信号或写表等操作仅返回失败值时，用 `RuntimeException` 报告运行错误。底层直接抛出的异常保留原类型。原生 Worker、业务自行创建的 Timer 和协程由宿主或创建方处理异常。
 
@@ -149,8 +159,10 @@
 注册时名称、分组不得为空串或全空白，`"0"` 有效。参数错误抛出 `InvalidArgumentException`，不截断、不占用注册资格。在 Server 进程模式和独立模式下，有名称的自定义进程都在子进程入口直接调用 `cli_set_process_title()`，不按平台分支。返回 `false` 不改变登记名或中断启动。组件不屏蔽 PHP 警告，宿主的错误处理策略仍然生效。
 
 - **注册定义。** 父进程调用 `addProcess($process)`。同一 Registry 按 Key 查重，复用配置、克隆配置或显式指定相同 Key 都拒绝第二次注册。成功注册后直接绑定进程对象，无需反向索引。
-- **自定义进程登记。** 子进程入口通过包内 `registerProcess($process)` 登记，直接读取已绑定进程的配置。两种来源在写表前均检查身份字段，禁止截断。
-- **原生进程登记。** 宿主用 `registerCurrent()` 提交稳定 Key、名称和分组。原生登记不能占用自定义定义的 Key，新增定义也不能占用已登记的原生 Key。冲突时不覆盖原记录。
+- **自定义进程登记。** 子进程入口通过包内 `registerProcess($process)` 登记，直接读取已绑定进程的配置。Key 在配置构造时校验，名称和分组在 `addProcess()` 时校验。登记时不重复校验。
+- **原生进程登记。** 宿主用 `registerCurrent()` 提交稳定 Key、名称和分组，由该入口校验三项参数。原生登记不能占用自定义定义的 Key，新增定义也不能占用已登记的原生 Key。冲突时不覆盖原记录。
+
+两条路径都由 Registry 将 Key、名称、分组、当前 PID 和来源封装为包内只读的 `ProcessRegistration`，交给 ProcessTable 分配代次。来源由 `ProcessSource` 枚举表示。登记对象仅用于本次调用，不改变配置的可写性，也不对外暴露。
 
 ### 4.2 一张表、一个 Key、一条当前记录
 
@@ -191,14 +203,20 @@
 
 Reporter 只在登记进程内使用。调用方不得克隆、序列化或跨进程传递。Reporter 用 Key 和固定代次标识本次登记，ProcessTable 负责核对实际写入者。
 
-- **登记与查询。** 登记时校验输入。重新登记或查询读到已有行时，检查[登记身份的完整性](design.md#internals)。发现残缺就报告异常，不覆盖原行或重置代次。
-- **心跳与停报。** 按 Key 读取登记行，代次和实际 PID 匹配时直接写入各自的字段，不逐次复查名称、分组等信息。失配时检查原行，正常换代或跨进程调用不写入。已登记行缺失或核对时发现身份残缺，直接报告异常。上报成功只表示本次写入成功。
+- **登记与查询。** [共享表](design.md#internals)信任登记入口提交的数据。换代时核对来源，查询时按字段组核对代次，不重复检查身份字段的完整性。
+- **心跳与停报。** 按 Key 读取登记行，代次和实际 PID 匹配时直接写入各自的字段，不逐次复查名称、分组等信息。代次或 PID 失配时不写入。已登记行缺失时直接报告异常。上报成功只表示本次写入成功。
 
 原生 Worker 由宿主登记、安排首拍和管理 Timer。需要观测初始化耗时时，在业务初始化前立即采样，随后按 `ProcessReporter::HEARTBEAT_INTERVAL_MS` 调度。退出时先清理 Timer，再调用 `shutdown()`。仅登记不会启动 Timer。见[示例 C](design.md#example-c)。
 
+业务自行 fork 的孙进程可通过继承的同一 Registry 以独立 Key 调用 `registerCurrent()`，自行上报和停报。祖父进程可查询这条记录，孙进程的启动、停止和回收由直接父进程负责。详见[孙进程示例](README.md#grandchild)。
+
 ### 5.2 保留原始采样，判断留给调用方
 
-首次心跳建立本地时间基线。后续每拍的延迟为 `max(0, 实际间隔毫秒数 − 100)`，并记录本代最大值及首次发生时间。计算使用单调时钟，公开时间戳为 Unix 毫秒，时长为毫秒，内存为字节。Reporter 不从共享表反推上次回调时刻。
+首次心跳建立本地时间基线。后续每拍的延迟为 `max(0, 实际间隔毫秒数 − 100)`，并记录本代最大值及首次发生时间。计算使用单调时钟，公开时间戳为 Unix 毫秒，时长为毫秒。Reporter 不从共享表反推上次回调时刻。
+
+每次心跳用 `memory_get_usage(true)` 采集 `memoryUsage`，用 `memory_get_peak_usage(true)` 采集 `memoryPeakUsage`。两者分别表示 PHP 内存管理器向系统申请并保留的内存当前值和峰值，单位为字节，包含暂未使用的空间。两者都不代表整个进程的常驻内存（RSS）。
+
+**峰值的统计起点。** Server 或 Supervisor 托管的自定义进程在每次启动和重新拉起时，由 `AbstractProcess` 在登记前重置当前子进程的 PHP 内存峰值。重置以当前用量为起点，不释放内存。原生 Worker、业务自行 fork 的孙进程和未绑定 Registry 的自定义进程由调用方决定是否重置。Registry 和 Reporter 均不重置峰值。业务再次重置会改变后续上报的统计起点。
 
 有效采样中的 `0` 是实测值。共享表内部用 `-1` 表示可空数值缺失，查询时统一还原为 `null`。心跳和关闭通知的内部代次标记仍用 `0` 表示尚无上报。详见[空值约定](design.md#table-values)。
 
@@ -217,7 +235,7 @@ Registry 提供两组查询。定义查询返回父进程注册的自定义进�
 
 两个列表都以 `processId` 为索引，遵循 PHP 原生数组键规则。`"0"` 等字符串可能成为整数键，运行信息中的 `processId` 始终是字符串。Bridge 等调用方自行决定序列化格式。
 
-注册后即可取得自定义进程对象。首次成功登记前无运行信息。查询不重复执行注册参数校验。查无记录或 Key 超过 63 字节时，单条查询返回 `null`。列表无记录时返回 `[]`。原生读取抛错或读到可识别的残缺身份时报告异常。运行信息逐行校验代次，未取得的可选值返回 `null`。例如首拍延迟为 `null`，下一拍完全准时的延迟为 `0`。存储时的空值编码由组件内部处理。字段见[设计第 4.4 节](design.md#process-registry)。
+注册后即可取得自定义进程对象。首次成功登记前无运行信息。查询不重复执行注册参数校验。查无记录或 Key 超过 63 字节时，单条查询返回 `null`。列表无记录时返回 `[]`。原生读取抛出的异常向上传递。运行信息逐行校验代次，未取得的可选值返回 `null`。例如首拍延迟为 `null`，下一拍完全准时的延迟为 `0`。存储时的空值编码由组件内部处理。字段见[设计第 4.4 节](design.md#process-registry)。
 
 **查询只反映最后一次成功登记和有效上报。** 强杀且没有继任者时，原 PID 和最后心跳可能长期保留。新 Worker 登记失败时也可能仍显示旧代。Registry 不探测 PID、不确认死亡、不记录退出原因。宿主或独立父进程自行回收并处理退出结果。
 
@@ -278,7 +296,7 @@ Swoole 6.2.4 的 [原生启动](https://github.com/swoole/swoole-src/blob/v6.2.4
 | `wait(false)` | 非阻塞回收，同样跳过未知 PID。可连续调用至返回 `false`，处理当前已退出的多个受管子进程 |
 | `run()` | 先调用一次 `start()`，随后只要 `hasChildren()` 为真就执行阻塞式 `wait()`。最后一个子进程回收且没有再次启动时正常返回 |
 
-**调用边界。** `wait()` 先校验监管权和退出回调重入。在 `onProcessExit()` 内调用任一形式的 `wait()` 均抛出 `LogicException`，即使刚回收了最后一个子进程。校验通过后，若本地集合为空，直接返回 `false`，不调用原生等待。
+**调用边界。** `wait()` 先校验监管权。若本地集合为空，直接返回 `false`，不调用原生等待。
 
 **未知 PID。** [原生等待](https://github.com/swoole/swoole-src/blob/v6.2.4/ext-src/swoole_process.cc#L358-L374)使用 [waitpid(-1, …)](https://github.com/swoole/swoole-src/blob/v6.2.4/include/swoole_process_pool.h#L114-L118)。若取得未知 PID，退出结果已被消耗，其他回收方无法再取得。Supervisor 不通知、不拉起、不改本地关系，在本次调用内使用原 `$blocking` 参数继续等待。专用父进程只安排一个回收方，混用其他回收机制的后果由调用方承担。
 
@@ -295,9 +313,11 @@ Swoole 6.2.4 的 [原生启动](https://github.com/swoole/swoole-src/blob/v6.2.4
 3. 回调正常返回后再核对整体关闭状态和本次管理意图。无显式管理请求时，仅 `true` 请求再启动一次。`false`、未设置或已清除回调均不拉起。退出码、信号和心跳只供业务判断。
 4. 再次启动沿用定义、配置、Key、原生句柄和已有 Pipe。仅在取得新 PID 后建立本地关联，新进程登记成功时才递增代次并创建新 Reporter。Pipe 残留消息及其他业务资源由调用方处理。
 
-**单独启动。** `startProcess($processId)` 启动本 Registry 已有且当前没有受管子进程的定义，成功返回新 PID。未知定义抛出 `InvalidArgumentException`。适用于回收后按需恢复、延迟拉起或整体启动时尚未启动成功的定义。不会重复注册或重新关闭注册。仍有旧进程待回收、正在处理该 Key 的退出决策或已整体关闭时抛出 `LogicException`。回调内通过返回值决定是否拉起，避免同一 Key 启动两次。
+**退出回调的调用约定。** 业务不得在 `onProcessExit()` 中重入同一 Supervisor 的 `wait()`（含非阻塞形式），也不得调用 `startProcess()` 手动启动当前回调对应的 Key。无显式管理请求时，立即拉起由回调返回 `true`。延迟拉起则返回 `false`，等 `wait()` 返回后再由业务安排启动。组件不检查这两种违规调用，后果由业务承担。回调内仍可查询 `hasChildren()` 或调用 `shutdown()`。
 
-**故障归属。** 回调抛错时回收仍生效，不执行本次拉起，原异常直接交给调用方。首次或再次启动仅返回 `false` 时抛出注明操作、Key 和进程类的 `RuntimeException`，底层直接抛错则原样传播。没有创建子进程就没有新的退出事件。父进程不包装 `ProcessException`。业务捕获异常后自行决定继续管理还是关闭其余子进程。
+**单独启动。** `startProcess($processId)` 启动本 Registry 已有且当前没有受管子进程的定义，成功返回新 PID。未知定义抛出 `InvalidArgumentException`。适用于回收后按需恢复、延迟拉起或整体启动时尚未启动成功的定义。不会重复注册或重新关闭注册。仍有旧进程待回收或已整体关闭时抛出 `LogicException`。
+
+**故障归属。** 回调抛错时回收仍生效，不执行本次拉起，原异常直接交给调用方。首次和再次启动都只判断 `Swoole\Process::start()` 是否返回 `false`。返回 `false` 时抛出注明操作、Key 和进程类的 `RuntimeException`，底层直接抛错则原样传播。成功时直接使用返回的 PID。没有创建子进程就没有新的退出事件。父进程不包装 `ProcessException`。业务捕获异常后自行决定继续管理还是关闭其余子进程。
 
 ### 7.5 停止、强制终止和重启
 
@@ -381,7 +401,7 @@ $drain = static function (array $expiredIds = []) use ($supervisor, &$shutdownRe
 | 异步换代 | 新旧 Worker 并存时旧代不能更新新身份。迟到的心跳和关闭通知按组校验 |
 | 强杀与连续拉起 | 登记前退出也能回收并通知。按回调返回值决定是否复用原句柄启动，默认不拉起。新代登记仍只占一行 |
 | 监管归属与部分启动 | 中途失败保留已启动的子进程，允许单独启动缺失的定义。子进程继承的对象不能控制兄弟进程 |
-| 监管查询与重入 | `hasChildren()` 接管前为假，接管后子进程调用抛错。退出回调内禁止重入阻塞或非阻塞等待 |
+| 监管查询 | `hasChildren()` 接管前为假，接管后子进程调用抛错。回收最后一个子进程后，退出回调内查询为假 |
 | 等待与退出 | 两种等待均跳过未知 PID，每次最多处理一个受管退出。非阻塞无结果时仍可能有子进程。最后一个退出且未重启后 `run()` 返回，阻塞等待中断且仍有子进程时抛错并保留关联 |
 | 退出决策 | 回调可覆盖和清除。回调抛错不拉起，重启失败不产生虚假退出。显式重启与回调同时要求启动时只执行一次 |
 | 停止与强杀 | 无受管目标时停止、强杀和重启均返回 `false`。协作停止可升级为 `kill()`。主动强杀不再拉起，外部强杀按退出回调决定。重复请求不重发，停止取消待执行的重启，旧 PID 回收后不再使用 |

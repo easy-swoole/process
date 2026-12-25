@@ -74,7 +74,7 @@ final class SocketTest extends ProcessTestCase
             $server = new class($config) extends AbstractTcpProcess {
                 private int $listener;
 
-                public function socket(): Socket
+                public function socket(): ?Socket
                 {
                     return $this->getSocketServer();
                 }
@@ -108,7 +108,7 @@ final class SocketTest extends ProcessTestCase
                 }
             };
             self::assertInstanceOf(AbstractSocketProcess::class, $server);
-            $this->throws(LogicException::class, fn() => $server->socket());
+            self::assertNull($server->socket());
             $s = new ProcessSupervisor((new ProcessRegistry())->addProcess($server));
             $s->start();
             try {
@@ -222,9 +222,7 @@ final class SocketTest extends ProcessTestCase
                     while ($state->get() !== 0) {
                         Coroutine::sleep(0.005);
                     }
-                    try {
-                        $this->getSocketServer();
-                    } catch (LogicException) {
+                    if ($this->getSocketServer() === null) {
                         $state->set(1);
                     }
                 }
@@ -316,7 +314,7 @@ final class SocketTest extends ProcessTestCase
 
                     protected function onException(Throwable $throwable): void
                     {
-                        if (str_contains($throwable->getMessage(), 'non-socket')) {
+                        if ($this->getSocketServer() === null && str_contains($throwable->getMessage(), 'non-socket')) {
                             $this->getConfig()->getArg()->add();
                         }
                     }

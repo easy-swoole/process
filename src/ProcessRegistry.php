@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace EasySwoole\Process;
 
+use EasySwoole\Process\Internal\ProcessRegistration;
+use EasySwoole\Process\Internal\ProcessSource;
 use EasySwoole\Process\Internal\ProcessTable;
 use EasySwoole\Process\Internal\Validation;
 use InvalidArgumentException;
@@ -60,7 +62,8 @@ class ProcessRegistry
         $this->closeRegistration();
         foreach ($this->processes as $id => $process) {
             if ($server->addProcess($process->getSwooleProcess()) === false) {
-                throw new RuntimeException("Server::addProcess() failed for [$id] [" . $process::class . '].');
+                $class = get_debug_type($process);
+                throw new RuntimeException("Server::addProcess() failed for [$id] [$class].");
             }
         }
     }
@@ -77,14 +80,28 @@ class ProcessRegistry
         if (isset($this->processes[$processId])) {
             throw new LogicException("Process [$processId] belongs to a custom process.");
         }
-        return $this->register($processId, $processName, $processGroup, false);
+        Validation::id($processId);
+        Validation::nameAndGroup($processId, $processName, $processGroup);
+        return $this->register(new ProcessRegistration(
+            $processId,
+            $processName,
+            $processGroup,
+            getmypid(),
+            ProcessSource::NATIVE
+        ));
     }
 
     /** @internal */
     public function registerProcess(AbstractProcess $process): ProcessReporter
     {
         $config = $process->getConfig();
-        return $this->register($config->getProcessId(), $config->getProcessName(), $config->getProcessGroup(), true);
+        return $this->register(new ProcessRegistration(
+            $config->getProcessId(),
+            $config->getProcessName(),
+            $config->getProcessGroup(),
+            getmypid(),
+            ProcessSource::CUSTOM
+        ));
     }
 
     public function getProcessInfo(string $processId): ?array
@@ -104,17 +121,14 @@ class ProcessRegistry
         }
     }
 
-    private function register(string $id, string $name, string $group, bool $custom): ProcessReporter
+    private function register(ProcessRegistration $registration): ProcessReporter
     {
-        $pid = getmypid();
+        $id = $registration->processId;
+        $pid = $registration->pid;
         if (($this->registered[$id] ?? null) === $pid) {
             throw new LogicException("Process [$id] already registered in PID $pid.");
         }
-        $generation = $this->table->register($id, $pid, [
-            'processName' => $name,
-            'processGroup' => $group,
-            'custom' => $custom,
-        ]);
+        $generation = $this->table->register($registration);
         $this->registered[$id] = $pid;
         return new ProcessReporter($this->table, $id, $generation);
     }

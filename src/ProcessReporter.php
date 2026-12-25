@@ -50,7 +50,7 @@ final class ProcessReporter
             'lastHeartbeatDelayMs' => $delay,
             'maxHeartbeatDelayMs' => $this->maxDelay,
             'maxHeartbeatDelayAt' => $this->maxDelayAt,
-            'memoryUsage' => memory_get_usage(),
+            'memoryUsage' => memory_get_usage(true),
             'memoryPeakUsage' => memory_get_peak_usage(true),
         ]);
     }
