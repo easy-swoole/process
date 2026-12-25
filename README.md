@@ -1,46 +1,43 @@
 # EasySwoole Process
 
-用 PHP 启动独立的子进程，处理队列、定时任务或自定义 Socket 服务。可以单独运行，也可以把进程交给已有的 Swoole Server 管理。无需安装 EasySwoole 主框架。
+用 PHP 启动子进程，执行一次性任务、运行常驻服务，或给已有的 Swoole Server 添加后台任务。无需安装 EasySwoole 主框架。
 
-第一次使用，按顺序完成 **[安装](#install) → [运行第一个子进程](#hello) → [启动和停止常驻任务](#worker)**。前两个示例都能自行结束。
+**第一次使用？** 先[安装组件](#install)，再用 [hello.php](#hello) 启动第一个子进程。看到父进程回收子进程后，就可以试试每秒打印时间的 [worker.php](#worker)。
 
-| 我想做什么 | 从这里开始 |
-| --- | --- |
-| 跑完一次任务就退出 | [hello.php](#hello) |
-| 让任务一直运行，或者启动多个同类进程 | [worker.php](#worker) · [多进程配置](#config) |
-| 停止、重启进程，决定崩溃后是否重新拉起 | [独立监管](#supervisor) |
-| 给 Swoole HTTP 服务添加后台任务 | [server.php](#server) |
-| 查看 PID、内存、心跳延迟，接入原生 Worker | [运行信息](#monitor) |
-| 使用 Pipe 通信、TCP 或 Unix Socket | [进阶用法](#more) |
-| 排查安装失败、进程不退出或没有心跳 | [常见问题](#faq) |
+| 想做什么 | 从哪里开始 | 运行后会看到什么 |
+| --- | --- | --- |
+| 执行一次任务 | [hello.php](#hello) | 子进程打印消息后退出 |
+| 运行常驻任务 | [worker.php](#worker) | 时钟每秒打印一次，演示约 3 秒后自动停止 |
+| 同时启动多个实例 | [clocks.php](#config) | 两个时钟各有自己的 PID |
+| 进程异常退出后重试 | [retry.php](#retry) | 父进程记录退出结果，异常时最多重试一次 |
+| 给 HTTP 服务添加后台任务 | [server.php](#server) | 刷新页面，看到后台计数器递增 |
+| 观察原生 HTTP Worker | [workers.php](#native-worker) | 查询心跳，比较重载前后的 PID 和代次 |
+
+**按需查阅**　[配置项](#options) · [停止与重启](#supervisor) · [运行信息](#monitor) · [Pipe 与 Socket](#more) · [常见问题](#faq)
 
 <a id="install"></a>
 
 ## 1. 安装
 
-准备一个支持创建子进程的命令行环境。以下命令以 Linux 或 macOS 终端为例。所有示例都用 `php 文件名.php` 启动。
+以下命令在 Linux 或 macOS 终端中执行。请使用支持创建子进程的 PHP 命令行环境。
 
-### 检查环境
-
-| 依赖 | 要求 | 在终端执行 |
+| 依赖 | 要求 | 检查命令 |
 | --- | --- | --- |
-| PHP CLI | PHP 8.2 及以上的 8.x 版本 | `php -v` |
-| Swoole 扩展 | 6.2.0 或更高版本 | `php --ri swoole` |
-| Composer | 用于安装 PHP 包 | `composer --version` |
-
-`php -v` 应显示 `(cli)`，`php --ri swoole` 的输出中应有 `Swoole => enabled` 和版本号。
+| PHP | 8.2 及以上的 8.x 版本，输出中有 `(cli)` | `php -v` |
+| Swoole 扩展 | 6.2.0 及以上，输出中有 `Swoole => enabled` | `php --ri swoole` |
+| Composer | 能正常显示版本号 | `composer --version` |
 
 <details>
 <summary>还没有安装 Swoole 或 Composer？</summary>
 
-已有 PHP、PECL 和编译环境时，可以参照 [Swoole 官方安装说明](https://github.com/swoole/swoole-src#install) 安装扩展。
+Composer 不会自动安装 PHP 扩展。已有 PHP、PECL 和编译环境时，可以参照 [Swoole 官方安装说明](https://github.com/swoole/swoole-src#install) 安装。
 
 ```bash
 pecl install swoole
 php --ini
 ```
 
-查看 `Loaded Configuration File` 指向的 CLI 配置文件。如果安装程序没有自动启用扩展，且其他已加载的配置文件里也没有启用它，在该文件中添加一行。
+查看 `Loaded Configuration File` 指向的 CLI 配置文件。如果已加载的配置文件都没有启用 Swoole，在该文件中添加一行。
 
 ```ini
 extension=swoole.so
@@ -48,50 +45,48 @@ extension=swoole.so
 
 重新执行 `php --ri swoole` 确认版本。机器上有多套 PHP 时，确保 `pecl` 和终端里的 `php` 对应同一套 PHP。
 
-如果找不到 `composer` 命令，请按 [Composer 官方安装说明](https://getcomposer.org/download/) 安装。安装本包不会自动安装 PHP 扩展。
+如果找不到 `composer` 命令，请按 [Composer 官方安装说明](https://getcomposer.org/download/) 安装。
 
 </details>
 
-### 把组件装进项目
+### 安装 1.0
 
-**1.0 正式版发布后**，在项目根目录用 Composer 安装。新建练习项目可以从第一行开始，已有项目只需执行最后一行。发布前试用请直接展开下方的源码安装步骤。
+已有项目请直接进入项目根目录。新建练习项目可以先执行下面两行。
 
 ```bash
 mkdir process-demo
 cd process-demo
+```
+
+在项目根目录安装组件。`^1.0` 会选择符合当前环境的最新 1.x 版本。
+
+```bash
 composer require 'easyswoole/process:^1.0'
 ```
 
-<details>
-<summary>1.0 尚未发布，或想直接试用仓库源码？</summary>
+**把示例文件放在项目根目录，与 `vendor/` 同级。** 这样可以直接使用示例中的 `vendor/autoload.php` 加载组件。
 
-在放置项目的目录中克隆仓库，安装当前分支的依赖。已经克隆仓库的用户在仓库根目录执行最后一行即可。
+<details>
+<summary>想先确认安装成功？运行这条命令，预期输出 hello/0</summary>
 
 ```bash
-git clone https://github.com/easy-swoole/process.git
-cd process
-composer install --no-dev
+php -r '
+require "vendor/autoload.php";
+echo (new EasySwoole\Process\ProcessConfig("hello/0"))->getProcessId(), PHP_EOL;
+'
 ```
 
-在组件仓库里无需再次 `composer require easyswoole/process`。源码分支可能包含正式版之后的改动。
+如果提示找不到文件或类，请查看[常见问题](#faq)和 [Composer 自动加载说明](https://getcomposer.org/doc/01-basic-usage.md#autoloading)。
 
 </details>
-
-两种方式任选一种。后面的 PHP 文件都放在 **`vendor/` 的同级目录**。代码开头的 `require __DIR__ . '/vendor/autoload.php';` 会加载 [Composer 生成的自动加载文件](https://getcomposer.org/doc/01-basic-usage.md#autoloading)。
-
-开始写代码前，在当前目录运行下面的命令。如果输出 `hello/0`，说明 PHP 已经能找到本组件。
-
-```bash
-php -r 'require "vendor/autoload.php"; echo (new EasySwoole\Process\ProcessConfig("hello/0"))->getProcessId(), PHP_EOL;'
-```
 
 <a id="hello"></a>
 
 ## 2. 第一个子进程，打印消息后退出
 
-终端里执行脚本的 PHP 进程叫**父进程**。它启动另一个 PHP 进程执行任务，这个新进程就是**子进程**。每个运行中的进程都有自己的编号，称为 PID。
+运行脚本的 PHP 进程叫**父进程**。它启动一个**子进程**来打印消息，然后等待子进程退出。每个进程都有自己的编号，称为 **PID**。
 
-新建 `hello.php`，复制以下完整代码。
+### 新建 `hello.php`
 
 ```php
 <?php
@@ -125,13 +120,11 @@ if ($exit !== false) {
 }
 ```
 
-保存后，在同一目录运行以下命令。
+### 运行并核对输出
 
 ```bash
 php hello.php
 ```
-
-正常情况下会看到三行输出，随后回到命令行。你看到的 PID 会不同。
 
 ```text
 父进程 42010 准备启动任务
@@ -139,21 +132,26 @@ php hello.php
 父进程已回收子进程 42011
 ```
 
-- `setArg()` 把启动参数传给子进程的 `run($arg)`。试试把消息改成自己的名字再运行一次。
-- `getSwooleProcess()` 取得原生进程对象，调用 `start()` 才会启动它。无需自己调用 `run()`。
-- `Process::wait()` 在父进程中等待并回收子进程，取得退出结果。
+你的 PID 会不同。注意示例里的 `42011` 出现了两次，说明父进程回收的正是打印消息的子进程。
 
-这个例子直接启动进程，没有自动心跳。`run()` 返回后也没有定时器或其他待处理事件，子进程就自然结束了。
+1. `setArg()` 设置消息。试着把消息换成自己的名字。
+2. `getSwooleProcess()->start()` 启动子进程。子进程自动执行 `run($arg)`。
+3. `Process::wait()` 让父进程等待并回收子进程，取得退出结果。
+
+这里直接调用原生 `start()`，没有自动心跳。`run()` 返回后，没有定时器或其他待处理事件，子进程就会自然退出。
 
 <a id="worker"></a>
 
-## 3. 常驻任务，每秒执行一次并正常停机
+## 3. 常驻任务，每秒打印一次时间
 
-现在让一个后台任务每秒打印一次时间。父进程观察约 3 秒，查看子进程信息，再通知它停止。
+子进程每秒打印一次时间。约 3 秒后，父进程查询子进程的 PID，再通知它停机。这个例子会用到两个新对象。
 
-这次会用到两个对象。`ProcessRegistry` 是注册器，保存要启动的进程定义和运行信息。`ProcessSupervisor` 是监管器，在独立运行时负责启动、发出停止请求和回收子进程。
+| 对象 | 在这个例子中负责什么 |
+| --- | --- |
+| `ProcessRegistry` 注册器 | 记录要启动的时钟，供父进程查询运行信息 |
+| `ProcessSupervisor` 监管器 | 启动时钟、请求停机、回收子进程 |
 
-新建 `worker.php`，复制以下完整代码。
+### 新建 `worker.php`
 
 ```php
 <?php
@@ -210,11 +208,11 @@ try {
 }
 ```
 
+### 运行并核对输出
+
 ```bash
 php worker.php
 ```
-
-输出类似下面这样。每一行时间前的数字是子进程 PID，应与父进程查到的 PID 一致。
 
 ```text
 时钟启动，PID 42020
@@ -224,29 +222,36 @@ php worker.php
 时钟已停止
 ```
 
-根据定时器触发时机，可能会多打印一行时间。`sleep(3)` 只控制演示时长，不能用来判断业务是否已准备好。
+时间前的 PID 应与父进程查到的 PID 一致。定时器触发时机不同，可能会多打印一行时间。
 
-**为什么这次 `run()` 返回后进程仍在运行？** 通过注册器启动的自定义进程会在进入业务前登记、立即上报一次心跳，之后每 100 毫秒自动上报。即使删掉打印时间的业务定时器，心跳也会让空闲进程继续运行。
+**想让时钟一直运行？** 把 `sleep(3);` 换成 `fgets(STDIN);`，在交互式终端里重新运行。按回车后，父进程才会查询并停止时钟。
 
-**怎样让它一直运行？** 把 `sleep(3);` 换成 `fgets(STDIN);`，在交互式终端里运行。时钟会一直走，按回车后父进程继续执行查询和停机代码。
+### 为什么 `run()` 返回后子进程还在运行？
 
-**谁负责清理？** 组件会撤销自己的心跳和 Pipe 监听。业务创建的定时器、连接和协程由业务清理。`onShutDown()` 可能在业务初始化完成前触发，也不保证此时有协程环境。进程被强杀时可能根本没有机会执行它。
+通过注册器启动的自定义进程会在执行 `run()` 前登记并上报第一次心跳，之后每 **100 毫秒**自动上报一次。即使删掉打印时间的定时器，心跳也会让空闲进程继续运行。
+
+- **启动时**　`sleep(3)` 只控制演示时长。任务是否准备就绪，需要业务自己判断。
+- **停机时**　组件撤销心跳和 Pipe 监听。你创建的定时器、连接和协程需要自己清理。
+- **清理时**　`onShutDown()` 可能在初始化完成前触发，也不保证有协程环境。强杀时可能没有机会执行清理。
 
 <a id="config"></a>
 
-## 4. 配置进程，启动多个实例
+## 4. 用同一个类启动多个进程
 
-一个类可以启动多个进程。记住三个不同的值就能区分它们。
+每个实例都要新建一份 `ProcessConfig`。用 `processId` 给任务编号，这个编号也叫 Key，在同一个注册器中必须唯一。以两个时钟为例，`clock/0` 和 `clock/1` 可以共用 `ClockProcess` 类和 `clocks` 分组。
 
-| 值 | 示例 | 什么时候变化 |
+| 标识 | 示例 | 重启时会怎样 |
 | --- | --- | --- |
-| `processId`，也叫 Key | `clock/0` | 你给任务起的唯一编号，重启后沿用。省略时自动生成，可用 `getProcessId()` 读取 |
-| `pid` | `42011` | 操作系统给本次运行分配的编号，重启后通常变化，也可能被复用 |
-| `generation`，也叫代次 | `1`、`2` | 同一个注册器、同一个 Key 每成功登记一次就加一 |
+| `processId`（Key） | `clock/0` | 沿用同一个任务编号 |
+| `pid` | `42020` | 操作系统重新分配，通常会变，也可能被复用 |
+| `generation`（代次） | `1` → `2` | 同一注册器中，同一个 Key 每成功登记一次就加一 |
 
-### 让两个时钟一起运行
+### 运行两个时钟
 
-复制一份 `worker.php`，命名为 `clocks.php`。在新文件里保留文件开头和 `ClockProcess` 类，把从 `$config =` 开始到文件末尾的内容替换为下面这段。
+复制 [worker.php](#worker) 并命名为 `clocks.php`。保留文件开头和 `ClockProcess` 类，替换从 `$config =` 到文件末尾的内容。
+
+<details>
+<summary>展开 clocks.php 的替换代码</summary>
 
 ```php
 $registry = new ProcessRegistry();
@@ -276,55 +281,73 @@ try {
 }
 ```
 
-运行 `php clocks.php`。现在应当能看到 `clock/0` 和 `clock/1` 两个不同的 PID。每次 `wait()` 最多处理一个受管子进程的退出，所以这里需要循环回收。
+</details>
 
-### 配置时机
+```bash
+php clocks.php
+```
 
-| 配置 | 默认值与约定 |
-| --- | --- |
-| `new ProcessConfig('clock/0')` | Key 在构造时确定，最多 63 字节。每个实例新建一份配置，Key 在同一注册器中唯一 |
-| `setProcessName('demo-clock')` | 注册前必填，最多 256 字节。用于展示和设置进程标题，可以重复 |
-| `setProcessGroup('clocks')` | 注册前必填，最多 128 字节。可将同类任务放在一组 |
-| `setArg($value)` | 默认 `null`，可传入数组、字符串等，子进程通过 `run($arg)` 接收 |
-| `setEnableCoroutine(true)` | 默认开启协程。普通进程可以关闭，TCP 和 Unix Socket 服务必须开启 |
-| `setPipeType(...)` | 默认关闭进程管道，按需开启 |
+你会看到 `clock/0` 和 `clock/1` 各自的 PID。每次 `wait()` 最多回收一个受管子进程，所以这里用循环等待两个进程都退出。
 
-名称和分组都不能只包含空白字符。各项设置可以链式调用。建议先配好再注册，特别是 Pipe 和协程选项，首次取得原生进程句柄后就不要再改。挂载或启动后，注册器不再接受新定义。
+<a id="options"></a>
 
-普通 PHP 变量在父子进程中各有一份。子进程修改 `$arg` 里的普通数组，父进程看不到这个变化。需要传递消息时可用 [Pipe](#more)，共享计数器可参考下文的 HTTP 示例。
+### 配置项速查
+
+| 配置 | 何时需要 | 说明 |
+| --- | --- | --- |
+| `new ProcessConfig('clock/0')` | 建议指定 Key | 最多 63 字节。省略时自动生成，用 `getProcessId()` 读取 |
+| `setProcessName('demo-clock')` | 注册前必填 | 最多 256 字节，用于展示和设置进程标题，可重复 |
+| `setProcessGroup('clocks')` | 注册前必填 | 最多 128 字节，用于归类 |
+| `setArg($value)` | 传递启动参数 | 默认 `null`，在 `run($arg)` 中接收 |
+| `setEnableCoroutine(true)` | 控制协程环境 | 默认开启。TCP 和 Unix Socket 服务必须开启 |
+| `setPipeType(...)` | 进程间通信 | 默认关闭，见 [Pipe 用法](#more) |
+
+名称和分组都不能只包含空白字符。请先配好再注册，首次获取原生进程句柄后不要再修改 Pipe 或协程选项。挂载到 Server 或启动监管器后，注册器不再接受新的自定义进程。
+
+父子进程各有一份普通 PHP 变量。子进程修改 `$arg` 里的普通数组，父进程看不到变化。要共享计数器，可以用 [Swoole Atomic](#server)。
 
 <a id="supervisor"></a>
 
-## 5. 独立运行时，如何停止和重启
+## 5. 独立运行时如何停止、重启与回收进程
 
-**选择一种运行方式。** 在专用的命令行父进程中、协程外启动 `ProcessSupervisor`。一个注册器只交给一个运行方。
+用 `ProcessSupervisor` 管理独立运行的子进程。请用专门的命令行脚本作为父进程，在协程外启动监管器。已有 Swoole Server 的项目可以直接看[第 6 节](#server)。
 
-| 需求 | 调用方式 |
+### 选择启动方式
+
+| 父进程接下来要做什么 | 启动方式 |
 | --- | --- |
-| 启动全部进程，一直等到全部退出 | `$supervisor->run()`，内部已经调用 `start()` |
-| 父进程还要查询、发命令或处理信号 | `$supervisor->start()`，之后由父进程调用 `wait()` 或 `wait(false)` |
+| 一直等到所有子进程退出 | `$supervisor->run()`，内部会启动并循环回收 |
+| 查询状态、发送命令或处理信号 | `$supervisor->start()`，之后自行调用 `wait()` 或 `wait(false)` |
 
-不要先调用 `start()` 再调用 `run()`。使用监管器后，子进程统一通过它回收，不再自行调用原生 `Process::wait()`。
+两种方式选一种。由监管器负责回收时，请勿混用原生 `Process::wait()`。
 
-### 常用操作
+### 管理已启动的进程
 
-以下方法都由启动这些子进程的父进程调用。`clock/0` 是注册时指定的 Key。
+下面的方法都由父进程在 `$supervisor` 上调用。`clock/0` 是注册时指定的 Key。
 
-| 方法 | 作用 |
-| --- | --- |
-| `stop('clock/0')` | 发出 SIGTERM，请求子进程清理并退出。回收后不再拉起 |
-| `restart('clock/0')` | 请求旧进程退出，等 `wait()` 回收后再启动一次 |
-| `startProcess('clock/0')` | 单独启动已注册、当前没有待回收子进程的任务，返回新 PID |
-| `kill('clock/0')` | 发出 SIGKILL 强制终止。仅在确有需要时使用，业务清理可能来不及执行 |
-| `shutdown()` | 请求全部进程停止，取消重启。调用后仍需回收 |
-| `hasChildren()` | 是否还有待回收的子进程，包括已退出但尚未回收的进程 |
-| `wait()` / `wait(false)` | 前者阻塞等待，后者立即检查。处理一次受管退出返回 `true` |
+| 目的 | 方法 | 结果 |
+| --- | --- | --- |
+| 正常停止 | `stop('clock/0')` | 发送 SIGTERM，请求清理退出，回收后不再拉起 |
+| 重启 | `restart('clock/0')` | 请求旧进程退出，等 `wait()` 回收后再启动 |
+| 恢复已停止的任务 | `startProcess('clock/0')` | 任务必须已注册，且没有待回收的子进程。返回新 PID |
+| 强制停止 | `kill('clock/0')` | 发送 SIGKILL，业务可能来不及清理 |
+| 全部停止 | `shutdown()` | 取消重启，请求全部子进程停止 |
+| 查看是否还需回收 | `hasChildren()` | 包括仍在运行和已退出但尚未回收的子进程 |
+| 等待退出 | `wait()` | 阻塞等待，处理一个受管子进程的退出后返回 `true` |
+| 立即检查 | `wait(false)` | 返回 `false` 表示这次没有回收子进程，子进程可能仍在运行 |
 
-`stop()`、`restart()`、`kill()` 返回 `true` 只表示请求已受理。没有对应的受管进程时返回 `false`。`wait(false)` 返回 `false` 时，子进程可能仍在运行。
+**发出停止请求后，记得回收。** `stop()`、`restart()`、`kill()` 返回 `true` 表示请求已受理。没有对应的受管进程时返回 `false`。调用 `shutdown()` 后也要继续 `wait()`，直到 `hasChildren()` 返回 `false`。
 
-### 进程意外退出后怎么办
+<a id="retry"></a>
 
-独立运行时，进程退出后默认不会自己重启。下面演示**只在异常退出时额外尝试一次**。复制一份第 3 节的 `worker.php`，命名为 `retry.php`。在新文件中保留 `$supervisor = new ProcessSupervisor($registry);` 这一行以及它之前的内容，将它后面的内容替换为以下代码。
+### 进程异常退出，最多重试一次
+
+默认情况下，监管器不会自动重启意外退出的进程。可以通过 `onProcessExit()` 决定是否重试。
+
+复制 [worker.php](#worker) 并命名为 `retry.php`。保留 `$supervisor = new ProcessSupervisor($registry);` 及之前的代码，替换这一行之后的全部内容。
+
+<details>
+<summary>展开 retry.php 的替换代码</summary>
 
 ```php
 $retried = false;
@@ -359,23 +382,38 @@ try {
 }
 ```
 
-运行 `php retry.php`。正常运行约 10 秒后，父进程请求停机并打印退出信息。
+</details>
 
-想验证重启策略，可以在 `retry.php` 的 `ClockProcess::run()` 方法体开头临时加一行 `throw new RuntimeException('模拟任务失败');`。再次运行时，出现异常日志是预期结果。你会看到同一个 Key 先后对应两个 PID，第二次失败后父进程结束。试完记得移除这一行。
+```bash
+php retry.php
+```
 
-- `onShutDown()` 是**子进程**的清理通知，`onProcessExit()` 是**父进程**回收后的通知。即使子进程来不及登记或清理，父进程仍能收到退出结果。
-- 回调里返回 `true` 表示希望重新拉起。请勿在回调里再次调用 `wait()` 或手动启动同一个 Key。主动停止、强杀或整体关闭后，回调返回 `true` 也不会重启。
-- 示例的 `$retried` 只管理一个任务。多个任务独立计数时，可用 Key 作为数组下标。若需要延迟重试，应由父进程调度，避免在退出回调中长时间阻塞。
+- **正常运行**　约 10 秒后父进程请求停机，打印退出信息。
+- **模拟失败**　在 `ClockProcess::run()` 方法体开头临时加上 `throw new RuntimeException('模拟任务失败');` 并重新运行。你会看到异常日志，同一个 Key 先后对应两个 PID。第二次失败后父进程结束。试完请删除这一行。
+
+| 回调 | 谁来执行 | 适合做什么 |
+| --- | --- | --- |
+| `onShutDown()` | 子进程 | 清理定时器、连接等业务资源 |
+| `onProcessExit()` | 父进程回收子进程后 | 记录退出码和信号，返回 `true` 请求重试。子进程来不及登记或清理时也能收到退出结果 |
+
+主动停止、强杀或整体关闭后，即使回调返回 `true` 也不会重启。不要在回调中再次调用 `wait()` 或手动启动同一个 Key。
+
+示例中的 `$retried` 只管理一个任务。多个任务可按 Key 分别计数。需要延迟重试时，由父进程调度，避免长时间阻塞退出回调。
 
 更多示例见[手动停止与恢复](design.md#example-j)和[关闭超时后强制停止](design.md#example-k)。
 
 <a id="server"></a>
 
-## 6. 已有 Swoole Server，怎样挂载后台任务
+## 6. 给 Swoole Server 添加后台任务
 
-如果应用已经有 Swoole Server，把注册器交给 Server 即可。同一批进程不要再用 `ProcessSupervisor` 启动。
+让后台进程 `counter/0` 每秒给共享计数器加一，HTTP Worker 负责读取并返回结果。这个例子可以单独运行。
 
-下面是一个可独立运行的 HTTP 服务。后台进程每秒给共享计数器加一，HTTP Worker 读取计数器和后台进程信息。新建 `server.php`。
+**接入已有服务时**，在 `$server->start()` 之前调用 `$registry->attachToServer($server)`。Swoole 负责启动和回收这些进程，同一批进程不要再交给 `ProcessSupervisor`。
+
+### 新建 `server.php`
+
+<details>
+<summary>展开 server.php 完整代码（后台计数器和 HTTP 服务）</summary>
 
 ```php
 <?php
@@ -435,7 +473,17 @@ $registry->attachToServer($server);
 $server->start();
 ```
 
-在第一个终端运行 `php server.php`，保持它运行。在第二个终端执行以下命令，也可以用浏览器打开同一地址并刷新。
+</details>
+
+### 启动服务并查看计数
+
+**终端 1** 启动服务，保持窗口打开。
+
+```bash
+php server.php
+```
+
+**终端 2** 执行下面的命令，也可以用浏览器打开同一地址。
 
 ```bash
 curl http://127.0.0.1:9501/
@@ -445,71 +493,265 @@ curl http://127.0.0.1:9501/
 {"count":3,"pid":42012,"generation":1}
 ```
 
-等几秒再请求一次，`count` 应该变大。回到第一个终端按 `Ctrl+C` 停止演示。端口被占用时，同时修改代码和访问地址中的 `9501`。
+隔几秒再访问，`count` 应该变大。演示结束后，在终端 1 按 `Ctrl+C` 停止服务。
 
-`attachToServer()` 要放在 `$server->start()` 之前。它只提交进程定义。各进程启动先后没有保证，所以第一次请求时 `pid` 和 `generation` 可能还是 `null`。Server 模式下的进程拉起与回收由 Swoole 管理。
+- **第一次查询到 `null`**　可能是后台进程还没登记。`attachToServer()` 只提交进程定义，启动顺序没有保证，稍后再查 `pid` 和 `generation`。
+- **端口被占用**　同时修改代码和访问地址中的 `9501`。
 
 <a id="monitor"></a>
 
-## 7. 查看运行信息
+## 7. 查询进程信息与心跳
 
-在持有同一个 `$registry` 的进程里查询。比如把下面这行放在 `worker.php` 的 `sleep(3);` 后面，或者在 HTTP 请求回调中读取。
+在 [worker.php](#worker) 的 `sleep(3);` 后面加上这一行，就能看到所有已登记进程的运行信息。
 
 ```php
 print_r($registry->getProcessInfoList());
 ```
 
-| 你想知道什么 | 调用方法 |
+查询时要使用**启动前创建的同一个注册器**。在另一个终端重新 `new ProcessRegistry()` 会得到独立的数据。
+
+### 查询方法速查
+
+| 想查什么 | 调用方法 |
 | --- | --- |
-| 注册了哪些自定义进程 | `$registry->getProcessList()` |
-| 取得某个进程对象，例如给它发消息 | `$registry->getProcess('clock/0')` |
-| 查询一个进程最近的运行信息 | `$registry->getProcessInfo('clock/0')` |
-| 查询全部运行信息，包括主动登记的原生 Worker | `$registry->getProcessInfoList()` |
+| 一个进程的运行信息 | `$registry->getProcessInfo('clock/0')` |
+| 全部运行信息，包括主动登记的原生 Worker | `$registry->getProcessInfoList()` |
+| 一个自定义进程对象，例如给它发消息 | `$registry->getProcess('clock/0')` |
+| 已注册的全部自定义进程对象 | `$registry->getProcessList()` |
 
-`addProcess()` 把定义放进注册器。子进程启动并成功登记后，才有运行信息。单条查不到时返回 `null`，列表没数据时返回 `[]`。在另一个终端重新 `new ProcessRegistry()` 会得到一份独立的数据，无法看到已有服务的进程。
+`addProcess()` 保存进程定义。子进程启动并成功登记后才有运行信息。查不到时，单条查询返回 `null`，列表查询返回 `[]`。
 
-### 怎么读这些数字
+### 怎么判断卡顿或频繁重启？
 
-| 字段 | 用途 |
+连续查询同一个 Key，对比两次结果。
+
+- **心跳是否正常**　看 `lastHeartbeatAt` 是否持续更新。两次心跳相隔 350 毫秒，扣除正常间隔 100 毫秒，本次延迟约 250 毫秒。第一次心跳的延迟为 `null`。
+- **是否频繁重启**　看 `generation` 是否不断递增，`registeredAt` 是否反复变化。
+- **进程是否退出**　`shutdownAt` 表示进程主动停报的时间。强杀可能留下旧记录，仅凭 PID 或空的 `shutdownAt` 无法判断进程是否还活着。
+
+<details>
+<summary>展开运行信息字段表，查看时间和内存单位</summary>
+
+| 字段 | 含义 |
 | --- | --- |
-| `processId`、`processName`、`processGroup` | 识别任务、名称和分组 |
-| `pid`、`parentPid`、`generation` | 当前记录所属的进程、父进程和代次 |
-| `registeredAt`、`lastHeartbeatAt`、`shutdownAt` | 登记、最近一次心跳、上报关闭的时间，单位为 Unix 毫秒 |
-| `lastHeartbeatDelayMs`、`maxHeartbeatDelayMs`、`maxHeartbeatDelayAt` | 最近延迟、最大延迟，以及首次出现最大延迟的时间 |
+| `processId`、`processName`、`processGroup` | 任务 Key、名称和分组 |
+| `pid`、`parentPid`、`generation` | 进程 PID、父进程 PID 和代次 |
+| `registeredAt`、`lastHeartbeatAt`、`shutdownAt` | 登记、最近一次心跳、停报的时间 |
+| `lastHeartbeatDelayMs`、`maxHeartbeatDelayMs` | 最近一次延迟、最大延迟，单位为毫秒 |
+| `maxHeartbeatDelayAt` | 首次出现最大延迟的时间 |
 | `memoryUsage`、`memoryPeakUsage` | PHP 内存用量和峰值，单位为字节 |
 
-例如，两次心跳相隔 350 毫秒，扣除正常间隔 100 毫秒，本次延迟约 250 毫秒。首拍还没有上一次采样，延迟为 `null`。可以在 PHP 里用 `date('H:i:s', intdiv($info['registeredAt'], 1000))` 把登记时间转成时分秒。
+时间字段都是 Unix 毫秒时间戳。用 `date('H:i:s', intdiv($info['registeredAt'], 1000))` 可以把登记时间转成时分秒。
 
-**有 PID 不等于进程还活着。** 进程被强杀时可能没有 `shutdownAt`，旧记录仍会保留。排查卡顿可以观察最近心跳时间是否持续更新。排查频繁重启可以连续查询同一个 Key，观察 `generation` 和 `registeredAt` 是否不断变化。业务是否已经可以接单，需要由业务另行判断。
+</details>
 
-### 把原生 Worker 也加入观测
+<a id="native-worker"></a>
 
-`AbstractProcess` 通过注册器启动后已自动上报，无需手动登记。Swoole 自己创建的 Worker 由宿主接入。
+## 8. 观测原生 HTTP Worker
 
-1. 在 `WorkerStart` 中调用 `$registry->registerCurrent("worker/{$workerId}", "http-{$workerId}", 'http')`，保存返回的 `ProcessReporter`。
-2. 立即调用一次 `$reporter->heartBeat()`。成功后由业务用 `Swoole\Timer::tick()` 按 `ProcessReporter::HEARTBEAT_INTERVAL_MS` 调度后续采样。
-3. `heartBeat()` 返回 `false` 时只停掉该定时器。异步重载期间，新 Worker 可能已经接管了这个 Key，旧 Worker 可以继续处理手上的请求。
-4. 在 `WorkerExit` 或 `WorkerStop` 中清理定时器，并调用 `$reporter->shutdown()` 结束上报。
+[第 6 节](#server)的后台计数器会自动上报心跳。要同时看到处理 HTTP 请求的原生 Worker，需要让每个 Worker 自己登记、上报和停报。
 
-完整代码见[原生 Worker 的登记、心跳与退出回调](design.md#example-c)。同一个 Worker 每次启动只登记一次，Key 不要与自定义进程重复。
+| 时机 | 自定义进程 | 原生 HTTP Worker |
+| --- | --- | --- |
+| 启动 | 用 `addProcess()` 注册，启动后自动登记 | Swoole 按 `worker_num` 创建，每个 Worker 在 `WorkerStart` 中调用一次 `registerCurrent()` |
+| 运行 | 组件自动上报 | 用返回的 `ProcessReporter` 立即上报一次，之后每 100 毫秒调用 `heartBeat()` |
+| 退出 | 组件自动清理 | 在 `WorkerExit` 和 `WorkerStop` 中清除定时器并调用 `shutdown()` |
+
+两种进程都可以通过 `$registry->getProcessInfoList()` 查询。只有原生 Worker 时，无需调用 `addProcess()` 或 `attachToServer()`。
+
+### 第一步，启动两个 HTTP Worker
+
+在项目根目录新建 `workers.php`。这个示例使用本机端口 `9502`，可以独立运行。
+
+<details>
+<summary>展开 workers.php 完整代码（登记、心跳、退出清理和 HTTP 查询）</summary>
+
+```php
+<?php
+
+use EasySwoole\Process\ProcessRegistry;
+use EasySwoole\Process\ProcessReporter;
+use Swoole\Http\Request;
+use Swoole\Http\Response;
+use Swoole\Http\Server;
+use Swoole\Timer;
+
+require __DIR__ . '/vendor/autoload.php';
+
+// 在启动前创建一次，让所有 Worker 共享同一张进程表。
+$registry = new ProcessRegistry();
+$server = new Server('127.0.0.1', 9502, SWOOLE_PROCESS);
+$server->set([
+    'worker_num' => 2,
+    'reload_async' => true,
+]);
+
+$server->on('Start', static function (Server $server) {
+    printf("重载本次演示的 Worker 请执行 kill -USR1 %d\n", $server->master_pid);
+});
+
+// 每个 Worker 进程各自保存这两个变量，供启动和退出回调共同使用。
+$reporter = null;
+$timerId = null;
+
+$startReporting = static function (Server $server, int $workerId) use ($registry, &$reporter, &$timerId) {
+    $key = "worker/{$workerId}";
+    $reporter = $registry->registerCurrent($key, "http-{$workerId}", 'http');
+
+    // 先报第一拍，不必等第一个定时周期。
+    if ($reporter->heartBeat()) {
+        $id = Timer::tick(
+            ProcessReporter::HEARTBEAT_INTERVAL_MS,
+            static function (int $id) use ($reporter, &$timerId) {
+                if (!$reporter->heartBeat()) {
+                    Timer::clear($id);
+                    $timerId = null;
+                }
+            }
+        );
+        if ($id === false) {
+            throw new RuntimeException("无法为 {$key} 创建心跳定时器");
+        }
+        $timerId = $id;
+    }
+
+    printf("%s 启动，PID %d，第 %d 代\n", $key, getmypid(), $reporter->getGeneration());
+};
+
+// 退出时先撤销自己的定时器，再通知注册器停止上报。
+$stopReporting = static function () use (&$reporter, &$timerId) {
+    if ($timerId !== null) {
+        Timer::clear($timerId);
+        $timerId = null;
+    }
+    if ($reporter !== null) {
+        $reporter->shutdown();
+        printf("PID %d 停止上报\n", getmypid());
+        $reporter = null;
+    }
+};
+
+$server->on('WorkerStart', $startReporting);
+$server->on('WorkerExit', $stopReporting);
+$server->on('WorkerStop', $stopReporting);
+
+$server->on('Request', static function (Request $request, Response $response) use ($registry) {
+    $workers = $registry->getProcessInfoList();
+    ksort($workers);
+    $response->header('Content-Type', 'application/json; charset=utf-8');
+    $response->end(json_encode($workers, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES) . "\n");
+});
+
+$server->start();
+```
+
+</details>
+
+在**终端 1** 启动服务，等两个 Worker 都打印启动信息。保留这个窗口，稍后会用到它打印的重载命令。
+
+```bash
+php workers.php
+```
+
+### 第二步，确认两个 Worker 都在上报
+
+在**终端 2** 运行下面的命令，隔几秒再运行一次。
+
+```bash
+curl http://127.0.0.1:9502/
+```
+
+应当能看到 `worker/0` 和 `worker/1` 两条记录，且两者的 `lastHeartbeatAt` 都在变大。一次请求只由其中一个 Worker 处理，但它可以从共享表中读到另一个 Worker 的心跳。
+
+<details>
+<summary>展开两条 Worker 记录的 JSON 示例（部分字段）</summary>
+
+```json
+{
+    "worker/0": {
+        "pid": 98424,
+        "generation": 1,
+        "lastHeartbeatAt": 1798190317770,
+        "lastHeartbeatDelayMs": 0,
+        "memoryUsage": 2361928,
+        "shutdownAt": null
+    },
+    "worker/1": {
+        "pid": 98425,
+        "generation": 1,
+        "lastHeartbeatAt": 1798190317770,
+        "lastHeartbeatDelayMs": 1,
+        "memoryUsage": 2359104,
+        "shutdownAt": null
+    }
+}
+```
+
+</details>
+
+只想查第一个 Worker 时，在请求回调中调用 `$registry->getProcessInfo('worker/0')` 即可。字段含义见[运行信息](#monitor)。
+
+### 第三步，重载并比较 PID 和代次
+
+1. 从终端 1 的启动日志中复制完整的 `kill -USR1` 命令，在终端 2 执行。请使用**本次演示的 Master PID**，不要用查询结果中的 Worker PID。
+2. 等终端 1 显示两个新 Worker 启动，再执行一次 `curl http://127.0.0.1:9502/`。
+3. 对比前后的结果。下面是一次本地演示的数据，你的 PID 会不同。
+
+| Key | 重载前 PID | 重载后 PID | 代次 |
+| --- | ---: | ---: | --- |
+| `worker/0` | 98424 | 98431 | 1 → 2 |
+| `worker/1` | 98425 | 98432 | 1 → 2 |
+
+**重载后仍然只有两条记录。** Key 使用稳定的 Worker 编号，每次成功登记都会增加代次。如果把 PID 拼进 Key，每次重载都会留下新的记录。
+
+异步重载时，新旧 Worker 可能短暂共存。旧 Worker 发现代次已变，`heartBeat()` 会返回 `false`。此时只清除旧定时器，让手上的请求继续执行，不要重新登记。
+
+演示结束后，在终端 1 按 `Ctrl+C` 停止服务。
+
+### 和后台计数器一起观测
+
+如果你已经跑通了[第 6 节](#server)，可以直接修改 `server.php`，复用它的 `$registry` 和 `$server`。
+
+1. 在文件顶部加上 `use EasySwoole\Process\ProcessReporter;`。
+2. 从 `workers.php` 复制 `$reporter = null;` 到 `$server->on('WorkerStop', $stopReporting);` 之间的代码，包含首尾两行。粘贴到 `server.php` 的 `$server->set(...)` 之后，保留原来的 `$registry->attachToServer($server);`。
+3. 在 `Request` 回调返回的数组里，紧跟 `'count' => $counter->get(),` 加一行 `'processes' => $registry->getProcessInfoList(),`。
+
+重新运行 `php server.php`，访问 `http://127.0.0.1:9501/`。查看返回结果中的 `processes`。
+
+| `worker_num` | 应该看到的 Key |
+| --- | --- |
+| `1`（第 6 节的配置） | `counter/0`、`worker/0` |
+| 改成 `2` 并重启服务 | `counter/0`、`worker/0`、`worker/1` |
+
+### 接入已有项目时注意什么？
+
+- **复用注册器**　在 `$server->start()` 前创建注册器并绑定事件。已有同名事件回调时，把逻辑合并进去。
+- **只登记一次**　`registerCurrent()` 依次接收唯一 Key、展示名称、分组。在 `WorkerStart` 中调用，避免在请求或定时器中反复登记。
+- **各自管理心跳**　`heartBeat()` 自动采集时间和内存，并核对 PID 和代次。每个 Worker 有自己的 `$reporter` 和 `$timerId`。`&` 让同一进程内的启动和退出回调共用这两个变量。
+- **退出时停报**　两个退出事件共用清理函数，重复触发也只清理一次。`$reporter->shutdown()` 只负责停报，仍属于当前代时才写入 `shutdownAt`。强杀时可能没有退出回调。
+- **异常由宿主处理**　原生 Worker 登记或上报失败时，不会调用 `AbstractProcess::onException()`。
+
+> 查询接口仅用于本机演示。返回值包含 PID 和内存等内部信息，线上请限制管理接口的访问权限。
+
+更多细节见[共用注册器](design.md#example-c)和[新旧 Worker 同时上报时的数据归属](design.md#single-table)。
 
 <a id="more"></a>
 
-## 8. 进阶用法
+## 9. 进程通信与 Socket 服务
 
 ### 通过 Pipe 给子进程发消息
 
-Pipe 是进程间传递消息的管道，默认关闭。要让子进程在收到消息时执行回调，需要在创建句柄前配置管道类型并开启监听。
+Pipe 是进程间传递消息的管道，默认关闭。要在收到消息时触发回调，请在创建原生进程句柄前配置管道类型并开启监听。
 
 ```php
 $config->setPipeType(\EasySwoole\Process\PipeType::DGRAM)
     ->setEnablePipeEvent(true);
 ```
 
-在子类中实现 `protected function onPipeReadable(\Swoole\Process $process): void`，通过 `$process->read()` 读取数据。发送端使用已有句柄的 `write()`。如果打开了监听却一直不读，可能反复触发可读事件。
+1. **发送端**通过已有的进程句柄调用 `write()` 发送消息。
+2. **接收端**在子类中实现 `protected function onPipeReadable(\Swoole\Process $process): void`，调用 `$process->read()` 读取消息。一直不读可能反复触发可读事件。
 
-- `DGRAM` 适合按条发送短消息。`STREAM` 是连续字节流，需要业务自己划分消息边界。
-- 开启 `setRedirectStdinStdout(true)` 时须选择 `STREAM` 并关闭可读监听。组合错误时，异常会指出 Key、进程类名和原因。
+`DGRAM` 适合按条发送短消息。`STREAM` 是连续字节流，需要自己划分消息边界。开启 `setRedirectStdinStdout(true)` 时须选择 `STREAM` 并关闭可读监听。组合错误时，异常会指出 Key、进程类名和原因。
 
 参见 [Worker 向自定义进程发送消息](design.md#example-h)。
 
@@ -518,39 +760,45 @@ $config->setPipeType(\EasySwoole\Process\PipeType::DGRAM)
 | 场景 | 继承的类 | 传入的配置 |
 | --- | --- | --- |
 | 监听本机 TCP 端口 | `AbstractTcpProcess` | `new TcpProcessConfig('127.0.0.1', 9502)` |
-| 同一台机器上的进程通过文件路径通信 | `AbstractUnixProcess` | `new UnixProcessConfig('/tmp/my-app.sock')` |
+| 通过本机文件路径通信 | `AbstractUnixProcess` | `new UnixProcessConfig('/tmp/my-app.sock')` |
 
-这些类位于 `EasySwoole\Process\Socket`。设置名称和分组后，注册、挂载与普通进程相同。基类已提供监听循环，业务实现 `onAccept()` 处理连接并负责关闭客户端。默认每个连接使用独立协程，设为 `setAsyncCallback(false)` 可串行处理。
+这些类位于 `EasySwoole\Process\Socket`。设置名称和分组后，注册、挂载与普通进程相同。
 
-Unix Socket 路径应由当前服务独占。重写 `onShutDown()` 时记得调用 `parent::onShutDown()` 关闭监听。参见 [Socket 配置示例](design.md#example-g)和[监听与连接处理](design.md#socket-lifecycle)。
+- **处理连接**　基类提供监听循环。实现 `onAccept()` 处理连接，并负责关闭客户端。
+- **控制并发**　默认每个连接使用独立协程，`setAsyncCallback(false)` 可改为串行处理。
+- **关闭监听**　重写 `onShutDown()` 时记得调用 `parent::onShutDown()`。Unix Socket 路径应由当前服务独占。
+
+参见 [Socket 配置示例](design.md#example-g)和[监听与连接处理](design.md#socket-lifecycle)。
 
 <a id="faq"></a>
 
-## 9. 常见问题
+## 10. 常见问题
 
-**Composer 提示缺少 `ext-swoole`，但网站能用 Swoole？**
+### Composer 提示缺少 `ext-swoole`，但网站能用 Swoole？
 
-检查终端执行的 `php --ini` 和 `php --ri swoole`。网站与命令行可能使用不同的 PHP 版本或配置文件。先让命令行加载所需扩展，再执行 Composer 安装。
+在终端执行 `php --ini` 和 `php --ri swoole`。网站与命令行可能使用不同的 PHP 版本或配置文件。让命令行加载所需扩展后，再执行 Composer 安装。
 
-**提示找不到 `vendor/autoload.php` 或 `EasySwoole\Process` 下的类？**
+### 找不到 `vendor/autoload.php` 或组件里的类？
 
-确认已经安装依赖，示例脚本与 `vendor/` 在同一级目录。若把脚本放进 `scripts/`，加载路径要改为 `dirname(__DIR__) . '/vendor/autoload.php'`。
+确认已[安装组件](#install)，且示例文件与 `vendor/` 在同一级目录。若把脚本放进 `scripts/`，加载路径要改为 `dirname(__DIR__) . '/vendor/autoload.php'`。
 
-**为什么 `run()` 写完了，终端一直不退出？**
+### 为什么 `run()` 返回后进程还不退出？
 
-通过注册器启动的进程会自动心跳。一次性任务可以照第 2 节直接启动。常驻任务请由父进程发起停止并回收。如果已经触发 `onShutDown()`，检查自己创建的定时器、监听和协程是否还在运行。
+通过注册器启动的进程会自动心跳。一次性任务可以照[第 2 节](#hello)直接启动。常驻任务请由父进程[发起停止并回收](#supervisor)。如果已经触发 `onShutDown()`，检查业务定时器、监听和协程是否还在运行。
 
-**为什么心跳停了，或者发出停止请求后没有立即响应？**
+### 为什么心跳停了，或者停止请求迟迟没有响应？
 
-业务长时间占用执行线程会推迟心跳和信号处理。检查是否有无休止的计算循环或阻塞调用。在协程中等待时可以用 `Swoole\Coroutine::sleep()` 让出执行权。示例里的 `sleep(3)` 只用在独立的父进程中。
+长时间占用执行线程会推迟心跳和信号处理。检查是否存在死循环或阻塞调用。在协程中等待时可以用 `Swoole\Coroutine::sleep()` 让出执行权。示例里的 `sleep(3)` 只用在独立的父进程中。
 
-**为什么进程抛异常后退出了？**
+### 为什么进程抛出异常后退出了？
 
-自定义进程会先把原始异常交给 `onException(Throwable $throwable)`。默认实现向上抛出，组件会为未处理的异常补充进程身份。如果异常被包装为 `EasySwoole\Process\Exception\ProcessException`，可以通过 `$exception->getPrevious()` 获取导致它的异常。要让消费者跳过一条失败的任务继续工作，请在处理这条任务的循环内部捕获异常。仅在 `onException()` 里记日志并返回，不会让已经退出的业务循环继续执行。
+自定义进程会先把原始异常交给 `onException(Throwable $throwable)`。默认实现向上抛出，组件会为未处理的异常补充进程身份。遇到 `EasySwoole\Process\Exception\ProcessException` 时，可用 `$exception->getPrevious()` 查看被包装的异常。
 
-**为什么报重复注册或注册已关闭？**
+如果希望消费者跳过一条失败的任务继续工作，请在**处理单条任务的循环内部**捕获异常。仅在 `onException()` 中记录日志并返回，已经退出的业务循环不会继续执行。
 
-同一个进程类可以注册多次，每次都要创建新实例并使用独立的 Key。所有 `addProcess()` 调用都应放在 `attachToServer()` 或监管器启动之前。重启已有任务使用 `restart()`，已回收的任务用 `startProcess()` 恢复。
+### 为什么提示重复注册或注册已关闭？
+
+同一个类可以注册多次，每次都要创建新实例并使用独立的 Key。所有 `addProcess()` 调用都应放在 `attachToServer()` 或监管器启动之前。独立运行时，重启已有任务用 `restart()`，恢复已回收的任务用 `startProcess()`。
 
 ## 进一步阅读
 
