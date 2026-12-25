@@ -1,0 +1,40 @@
+{
+    "name": "easyswoole/process",
+    "type": "library",
+    "description": "EasySwoole 进程运行、心跳观测与统一管理组件",
+    "keywords": [
+        "easyswoole",
+        "swoole",
+        "process",
+        "heartbeat"
+    ],
+    "homepage": "https://www.easyswoole.com/",
+    "license": "Apache-2.0",
+    "authors": [
+        {
+            "name": "YF",
+            "email": "291323003@qq.com"
+        }
+    ],
+    "require": {
+        "php": "^8.2",
+        "ext-swoole": ">=6.2.0"
+    },
+    "require-dev": {
+        "easyswoole/swoole-ide-helper": "^1.2",
+        "phpunit/phpunit": "^11.5 || ^12.5 || ^13.4"
+    },
+    "autoload": {
+        "psr-4": {
+            "EasySwoole\\Process\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "EasySwoole\\Process\\Tests\\": "tests/"
+        }
+    },
+    "scripts": {
+        "test": "phpunit"
+    }
+}

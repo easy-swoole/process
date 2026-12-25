@@ -45,7 +45,7 @@
 | 仅观测原生进程 | `$registry->registerCurrent(...)` | 宿主继续管理，登记本身不授予控制权 |
 | 自行启动单个进程 | `$process->getSwooleProcess()` | 可完全脱离 Registry，由调用方启动、停止和回收 |
 
-**两种运行方式共用同一个定义注册开关。** `addProcess()` 在父进程中收集定义。Server 挂载和 Supervisor 首次整体启动均在预检通过后、提交第一个句柄或启动第一个进程前调用包内的 `closeRegistration()`。构造 Supervisor、获取句柄和预检失败都不会关闭注册。
+**两种运行方式共用同一个定义注册开关。** `addProcess()` 在父进程中收集定义。Server 挂载和 Supervisor 首次整体启动都在提交第一个句柄或启动第一个进程前调用包内的 `closeRegistration()`。该方法核对所有定义的 Key、名称和分组，通过后才关闭注册。构造 Supervisor、获取句柄和预检失败都不会关闭注册。
 
 - 关闭后再添加定义、重复挂载、再次整体启动、切换运行方式或由另一个 Supervisor 接管同一 Registry，均抛出 `LogicException`。即使只成功挂载或启动了一部分，也不重新开放注册。
 - 关闭只限制定义集合。查询、`registerCurrent()`、`registerProcess()`、心跳和停报照常执行。重新拉起已有进程时沿用原定义，不再次关闭注册。
@@ -69,6 +69,8 @@
 
 `AbstractProcess` 只接收一个 `ProcessConfig`。`processId` 和 Socket 子类的监听地址（`socketFile` 或 `host`、`port`）在构造时确定，只提供 Getter。所有配置 Setter 返回 `static`，支持链式调用。名称和分组须在注册前设置。所有配置须在首次创建原生句柄、挂载或启动之前完成，以最先发生者为准。组件不复制或冻结配置，越界修改由调用方负责。
 
+**配置组合由 Setter 校验。** `ProcessConfig` 检查 Pipe 组合，TCP 和 Unix 配置拒绝关闭协程。创建原生句柄、挂载和启动时不再复查这两项约束。业务绕过 Setter 或重写 Getter 导致配置违规，后果由业务承担。
+
 **获取句柄与绑定 Registry 不分先后。** `getSwooleProcess()` 首次调用时创建原生句柄，以后返回同一对象。`addProcess()` 校验并绑定定义，不重建句柄。提前取得句柄时，也应在挂载或启动前完成绑定。调用方不得绕过运行方自行启动已绑定的进程，或将已启动的原生句柄交给 Registry 接管。
 
 [四个业务扩展点](design.md#abstract-process)中，普通业务子类只需实现 `run($arg)`。其余为 `onPipeReadable()`、`onShutDown()` 和 `onException()`。
@@ -79,7 +81,7 @@
 
 **Pipe、标准流重定向和可读监听默认都关闭。** `setPipeType()` 只接受整型枚举 `PipeType`，默认 `PipeType::NONE`。重定向要求 `PipeType::STREAM`，可读监听允许 `PipeType::STREAM` 或 `PipeType::DGRAM`。重定向与可读监听互斥。每个 Setter 只修改自己的属性，冲突时抛出 `InvalidArgumentException` 并保留原配置。详见 [Pipe 组合规则](design.md#pipe-setters)。
 
-开启监听后，基类只将可读事件转交 `onPipeReadable(Swoole\Process $process): void`。业务负责读取、处理 EOF 和错误，按需自行撤销监听。基类不探测对端状态。详见[监听约定](design.md#pipe-review)。
+`enablePipeEvent = true` 时，基类负责注册和撤销 Pipe 可读监听，将可读事件交给 `onPipeReadable(Swoole\Process $process): void`。业务负责读取、处理 EOF 和错误，可以提前撤销监听。基类不探测对端状态，也不识别业务替换的监听。替换监听的后果由业务承担。需要自行管理事件时，保持 `enablePipeEvent = false`。详见[监听约定](design.md#pipe-review)。
 
 **受管自定义进程强制心跳。** 子进程进入原生回调后先登记，取得 Reporter 就立即调用一次 `heartBeat()`。首拍成功后按 `ProcessReporter::HEARTBEAT_INTERVAL_MS`（固定 100 ms）创建周期 Timer，再安装信号、退出和可选 Pipe 回调，最后调用 `run($arg)`。信号处理器生效前进程被终止，按意外退出处理，不保证任何进程内清理回调。
 
@@ -89,7 +91,9 @@
 
 ### 3.2 Socket 服务与停机通知
 
-Unix/TCP 服务要求开启协程。`asyncCallback` 默认 `true`，每个连接使用独立协程执行 `onAccept()`。设为 `false` 时在监听协程内串行执行。两类服务都允许重写 `run()`，需要内置监听时由业务调用 `parent::run($arg)`。
+`AbstractTcpProcess` 和 `AbstractUnixProcess` 继承 `AbstractSocketProcess`，各自在 `run()` 中创建并绑定 Socket。共同基类负责监听、分发连接和关闭监听。业务继承对应的 TCP 或 Unix 进程类，实现 `onAccept()`。两类服务都允许重写 `run()`，需要内置监听时由业务调用 `parent::run($arg)`。
+
+`TcpProcessConfig` 和 `UnixProcessConfig` 各自直接继承 `ProcessConfig`，独立维护监听参数并要求开启协程。绑定成功后，进程将 Socket、`backlog` 和 `asyncCallback` 传给共同基类。`asyncCallback` 默认 `true`，每个连接使用独立协程执行 `onAccept()`。设为 `false` 时在监听协程内串行执行。
 
 - 两类服务的 `backlog` 默认 2048。TCP 使用 IP 字面地址，`host` 含冒号时选择 `AF_INET6`，否则选择 `AF_INET`。组件不解析域名，不额外检查地址、端口、路径或 backlog 的合理性。配置按原值传递，底层自行解释参数。原生操作明确失败时报告错误。
 - `getSocketServer(): Socket` 只在监听有效期间返回原生 Socket，未创建或已释放时调用会抛出异常。TCP 的 `reusePort` 默认开启，可显式关闭。端口 `0` 表示动态分配。监听成功后，子类自行调用 `getsockname()` 获取实际地址，配置保留原值。
@@ -98,10 +102,12 @@ Unix/TCP 服务要求开启协程。`asyncCallback` 默认 `true`，每个连接
 **`onShutDown()` 与 `run()` 相互独立。** 首次进入 `cleanup()` 就安排停机通知，即使 `run()` 尚未调用或仍在执行。信号、初始化异常、自然退出和 PHP 退出兜底共用此入口，每次运行最多通知一次。即使停报抛错，组件也通过 `try/finally` 给关闭钩子和必要清理保留执行机会。
 
 - 回调执行时不保证有活跃事件循环或协程上下文。业务自行判断资源是否初始化、当前能否等待，并负责停止接单、撤销自建事件和排空任务。组件只清理自身资源，允许 Timer 和监听已被释放。
-- Unix/TCP 基类在 `onShutDown()` 中先保存监听 Socket 的局部引用，再将属性置空，最后关闭局部引用。被 `close()` 唤醒的 `accept()` 看到空引用时正常结束。`onListenReady()` 或串行 `onAccept()` 恢复后，基类在下一次 `accept()` 前检查监听是否仍存在。覆盖关闭钩子时须调用 `parent::onShutDown()`。业务初始化可能暂停时，业务自行处理停机后是否继续调用 `parent::run()`。
+- `AbstractSocketProcess` 在 `onShutDown()` 中先保存监听 Socket 的局部引用，再将属性置空，最后关闭局部引用。被 `close()` 唤醒的 `accept()` 看到空引用时正常结束。`onListenReady()` 或串行 `onAccept()` 恢复后，基类在下一次 `accept()` 前检查监听是否仍存在。覆盖关闭钩子时须调用 `parent::onShutDown()`。业务初始化可能暂停时，业务自行处理停机后是否继续调用 `parent::run()`。
 - `shutdownAt` 表示本代上报了关闭通知。进程仍可能在排空。强杀或崩溃时可能完全没有通知。
 
 ### 3.3 原始异常与进程身份
+
+**每条独立执行链只在入口分发一次异常。** `onListenReady()` 和串行 `onAccept()` 的未捕获异常沿调用栈传播至 `run()` 外层。此时监听流程已经中断，即使 `onException()` 正常返回，组件也不会恢复监听或主动停机。并发 `onAccept()` 的异常由连接协程入口处理。业务吞掉异常后的资源处理与服务状态由业务负责。
 
 **首次分发不按异常类型过滤。** 自定义子进程在业务回调中捕获的原始 `Throwable`，包括业务主动抛出的 `ProcessException`，都先交给 `onException(Throwable $throwable): void`。钩子默认重抛，正常返回表示已处理。业务可在 `onAccept()` 内自行隔离单连接错误。未处理的协程异常可能影响整个进程。
 
@@ -109,7 +115,9 @@ Unix/TCP 服务要求开启协程。`asyncCallback` 默认 `true`，每个连接
 
 **入口准备失败一律中断初始化。** 登记、首拍、Timer 或事件安装抛错时，通知异常钩子并保证进入清理，给 `onShutDown()` 一次执行机会，不调用 `run()`。业务处理后正常返回时，组件不强制非零退出码，也不再制造异常。首拍返回 `false` 仍只跳过 Timer。
 
-`ProcessException` 仅用于自定义子进程内部。Registry、Supervisor、Reporter 和内部表均不构造它。参数错误用 `InvalidArgumentException`，重复注册、来源冲突和调用时机错误用 `LogicException`，底层仅返回失败值时用 `RuntimeException` 报告运行错误。底层直接抛出的异常保留原类型。原生 Worker、业务自行创建的 Timer 和协程由宿主或创建方处理异常。
+`ProcessException` 仅用于自定义子进程内部。Registry、Supervisor、Reporter 和内部表均不构造它。参数错误用 `InvalidArgumentException`，重复注册、来源冲突和调用时机错误用 `LogicException`。创建资源、安装事件、挂载、启动、发送信号或写表等操作仅返回失败值时，用 `RuntimeException` 报告运行错误。底层直接抛出的异常保留原类型。原生 Worker、业务自行创建的 Timer 和协程由宿主或创建方处理异常。
+
+撤销心跳 Timer、移除 Pipe 监听和关闭监听 Socket 时，组件不检查释放操作的返回值，不重试，也不因返回 `false` 抛出异常。操作直接抛出的异常仍按本节处理。
 
 ## 4. 注册与换代
 
@@ -228,10 +236,12 @@ ProcessSupervisor
 
 构造函数只接收 Registry，`getRegistry()` 返回同一实例。构造不启动子进程、不关闭注册、不安装信号处理器。组件不创建额外的管理进程，也不负责守护进程化。
 
+**管理操作由业务串行执行。** 宿主在监管父进程中串行调用同一个 Supervisor 的启动、回收和控制方法。异步信号处理器只记录请求，等当前操作返回后由主循环处理。业务异步重入造成的后果由业务承担。同步退出回调仍遵守第 7.3、7.4 节的调用约定。
+
 ### 7.2 监管权与首次启动
 
-1. `start()` 在专用父进程中检查运行环境、定义归属及配置组合。空集合无法独立启动。预检失败时注册仍开放。
-2. 预检通过后调用一次 `closeRegistration()`，记录实际监管父进程的 PID。此后即使首个启动失败也不恢复注册。重复整体启动、其他 Supervisor 接管同一 Registry 或切换到 Server 挂载都抛出 `LogicException`。
+1. `start()` 在专用父进程中检查运行环境并要求定义集合非空。
+2. 调用一次 `closeRegistration()` 核对定义身份并关闭注册。预检失败时注册仍开放。成功后记录实际监管父进程的 PID，此后即使首个启动失败也不恢复注册。重复整体启动、其他 Supervisor 接管同一 Registry 或切换到 Server 挂载都抛出 `LogicException`。
 3. 按定义逐个取得原生句柄并调用 `Swoole\Process::start()`。每次成功立即记录 Key、PID 及其对应关系。全部发起后返回，不等登记、首拍或业务就绪，不进入回收循环。
 4. 例如 A、B 已启动，C 启动失败，立即抛错，不再启动 D。保留 A、B 的本地监管关系，不自动回滚。调用方可继续回收、整体关闭，或对 C、D 分别调用 `startProcess()`。
 
@@ -307,7 +317,7 @@ $supervisor->onProcessExit(
 $supervisor->run();
 ```
 
-**业务管理停机期限。** 宿主在启动后周期性调用下方的调度回调。正常运行时传空数组，收到停机请求后调用一次 `shutdown()`。只有关闭期间才传入业务判定已超时的 Key。
+**业务管理停机期限。** 宿主的停机事件只设置请求标记。主循环串行执行回收和关闭，只有关闭期间才传入业务判定已超时的 Key。
 
 ```php
 use EasySwoole\Process\ProcessSupervisor;
@@ -315,14 +325,18 @@ use EasySwoole\Process\ProcessSupervisor;
 $supervisor = new ProcessSupervisor($registry);
 $supervisor->start();
 
-$onShutdown = static function () use ($supervisor): void {
-    $supervisor->shutdown();
+$shutdownRequested = false;
+$onShutdown = static function () use (&$shutdownRequested): void {
+    $shutdownRequested = true;
 };
 
-$drain = static function (array $expiredIds = []) use ($supervisor): bool {
-    while ($supervisor->wait(false)) {
-        // 先回收已退出的子进程
-    }
+$drain = static function (array $expiredIds = []) use ($supervisor, &$shutdownRequested): bool {
+    do {
+        if ($shutdownRequested) {
+            $shutdownRequested = false;
+            $supervisor->shutdown();
+        }
+    } while ($supervisor->wait(false));
     foreach ($expiredIds as $processId) {
         $supervisor->kill($processId);
     }

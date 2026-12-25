@@ -1,0 +1,295 @@
+<?php
+
+declare(strict_types=1);
+
+namespace EasySwoole\Process\Tests;
+
+use EasySwoole\Process\Exception\ProcessException;
+use EasySwoole\Process\Internal\ProcessTable;
+use EasySwoole\Process\PipeType;
+use EasySwoole\Process\ProcessConfig;
+use EasySwoole\Process\ProcessRegistry;
+use EasySwoole\Process\ProcessSupervisor;
+use EasySwoole\Process\Socket\TcpProcessConfig;
+use EasySwoole\Process\Socket\UnixProcessConfig;
+use InvalidArgumentException;
+use LogicException;
+use ReflectionProperty;
+use RuntimeException;
+use Swoole\Process;
+use Swoole\Server;
+use TypeError;
+
+final class RegistryTest extends ProcessTestCase
+{
+    public function testConfiguration(): void
+    {
+        $config = new ProcessConfig();
+        self::assertNotSame((new ProcessConfig())->getProcessId(), $config->getProcessId());
+        self::assertSame('', $config->getProcessName());
+        self::assertSame('', $config->getProcessGroup());
+        self::assertNull($config->getArg());
+        self::assertTrue($config->isEnableCoroutine());
+        self::assertSame(PipeType::NONE, $config->getPipeType());
+        self::assertFalse($config->isEnablePipeEvent());
+        self::assertFalse($config->isRedirectStdinStdout());
+        foreach (['', ' ', '　', "\0a", str_repeat('a', 64)] as $id) {
+            $this->throws(InvalidArgumentException::class, fn() => new ProcessConfig($id));
+        }
+        $this->throws(InvalidArgumentException::class, fn() => $config->setProcessName(str_repeat('名', 86)));
+        $this->throws(InvalidArgumentException::class, fn() => $config->setProcessGroup(str_repeat('组', 43)));
+        $this->throws(InvalidArgumentException::class, fn() => new ProcessRegistry(0));
+
+        foreach ([new TcpProcessConfig('::1', 0), new UnixProcessConfig('/tmp/unused')] as $socket) {
+            self::assertTrue($socket->isEnableCoroutine());
+            self::assertTrue($socket->isAsyncCallback());
+            self::assertSame(2048, $socket->getBacklog());
+            self::assertSame($socket, $socket->setArg('a')->setBacklog(50)->setAsyncCallback(false));
+            self::assertSame(50, $socket->getBacklog());
+            self::assertFalse($socket->isAsyncCallback());
+            $this->throws(InvalidArgumentException::class, fn() => $socket->setEnableCoroutine(false));
+            self::assertTrue($socket->isEnableCoroutine());
+        }
+        self::assertTrue((new TcpProcessConfig('127.0.0.1', 0))->isReusePort());
+    }
+
+    public function testInvalidPipeChangesAreAtomic(): void
+    {
+        $config = new ProcessConfig();
+        $this->throws(TypeError::class, fn() => $config->setPipeType(1));
+        $this->throws(InvalidArgumentException::class, fn() => $config->setEnablePipeEvent(true));
+        $this->throws(InvalidArgumentException::class, fn() => $config->setRedirectStdinStdout(true));
+        $config->setPipeType(PipeType::STREAM)->setRedirectStdinStdout(true);
+        $this->throws(InvalidArgumentException::class, fn() => $config->setEnablePipeEvent(true));
+        $this->throws(InvalidArgumentException::class, fn() => $config->setPipeType(PipeType::DGRAM));
+        self::assertSame(PipeType::STREAM, $config->getPipeType());
+        self::assertFalse($config->isEnablePipeEvent());
+        self::assertTrue($config->isRedirectStdinStdout());
+        $config->setRedirectStdinStdout(false)->setEnablePipeEvent(true);
+        $this->throws(InvalidArgumentException::class, fn() => $config->setRedirectStdinStdout(true));
+        self::assertFalse($config->isRedirectStdinStdout());
+        $this->throws(InvalidArgumentException::class, fn() => $config->setPipeType(PipeType::NONE));
+        self::assertSame(PipeType::STREAM, $config->getPipeType());
+        self::assertTrue($config->isEnablePipeEvent());
+    }
+
+    public function testDefinitionOwnershipAndSources(): void
+    {
+        $registry = new ProcessRegistry();
+        $config = new ProcessConfig('0');
+        $a = $this->idle($config);
+        $handle = $a->getSwooleProcess();
+        $config->setProcessName('0')->setProcessGroup('  ');
+        $this->throws(InvalidArgumentException::class, fn() => $registry->addProcess($a));
+        $config->setProcessGroup('0');
+        $b = $this->idle($this->config('b'));
+        self::assertSame($a::class, $b::class);
+        $registry->addProcess($a)->addProcess($b);
+        self::assertSame($handle, $a->getSwooleProcess());
+        self::assertSame([0 => $a, 'b' => $b], $registry->getProcessList());
+        self::assertSame([], $registry->getProcessInfoList());
+        self::assertNull($registry->getProcessInfo('0'));
+        $other = new ProcessRegistry();
+        $this->throws(LogicException::class, fn() => $other->addProcess($a));
+        $this->throws(LogicException::class, fn() => $registry->addProcess($this->idle($config)));
+        $this->throws(LogicException::class, fn() => $registry->registerProcess($this->idle($config)));
+        $this->throws(LogicException::class, fn() => $registry->registerCurrent('0', 'w', 'g'));
+        $registry->registerCurrent('worker', 'w', 'g');
+        $this->throws(LogicException::class, fn() => $registry->addProcess($this->idle($this->config('worker'))));
+        self::assertNull($other->getProcessInfo('worker'));
+    }
+
+    public function testDefinitionCannotReuseKeyRegisteredInAnotherProcess(): void
+    {
+        $registry = new ProcessRegistry();
+        $worker = new Process(static function () use ($registry): void {
+            $registry->registerCurrent('worker/0', 'worker', 'http');
+        }, false, 0);
+        $pid = $worker->start();
+        $this->reap($pid);
+        $before = $registry->getProcessInfo('worker/0');
+        self::assertSame($pid, $before['pid']);
+
+        $definition = $this->idle($this->config('worker/0'));
+        $this->throws(LogicException::class, fn() => $registry->addProcess($definition));
+        self::assertNull($registry->getProcess('worker/0'));
+        self::assertSame($before, $registry->getProcessInfo('worker/0'));
+    }
+
+    public function testReporterBaselineAndShutdown(): void
+    {
+        $r = new ProcessRegistry(32);
+        $id = str_repeat('k', 63);
+        $name = str_repeat('n', 256);
+        $group = str_repeat('g', 128);
+        $this->throws(InvalidArgumentException::class, fn() => $r->registerCurrent($id, "$name!", $group));
+        $this->throws(InvalidArgumentException::class, fn() => $r->registerCurrent($id, '0', "\t"));
+        $p = $r->registerCurrent($id, $name, $group);
+        self::assertSame(1, $p->getGeneration());
+        self::assertNull($r->getProcessInfo($id)['lastHeartbeatAt']);
+        self::assertTrue($p->heartBeat());
+        $first = $r->getProcessInfo($id);
+        self::assertSame($group, $first['processGroup']);
+        self::assertSame($name, $first['processName']);
+        self::assertNull($first['maxHeartbeatDelayMs']);
+        self::assertNull($first['lastHeartbeatDelayMs']);
+        self::assertGreaterThan(0, $first['memoryUsage']);
+        self::assertTrue($p->heartBeat());
+        self::assertSame(0, $r->getProcessInfo($id)['maxHeartbeatDelayMs']);
+        usleep(140000);
+        $p->heartBeat();
+        $delayed = $r->getProcessInfo($id);
+        self::assertGreaterThanOrEqual(35, $delayed['lastHeartbeatDelayMs']);
+        $p->heartBeat();
+        $p->shutdown();
+        $last = $r->getProcessInfo($id);
+        self::assertSame($delayed['maxHeartbeatDelayAt'], $last['maxHeartbeatDelayAt']);
+        self::assertNotNull($last['shutdownAt']);
+        $p->shutdown();
+        self::assertFalse($p->heartBeat());
+        self::assertSame([$id => $last], $r->getProcessInfoList());
+        $this->throws(LogicException::class, fn() => $r->registerCurrent($id, 'new', 'g'));
+    }
+
+    public function testOverlappingWorkersRejectOldReporterAndInheritedPid(): void
+    {
+        $r = new ProcessRegistry();
+        $old = $r->registerCurrent('0', 'old', 'g');
+        $old->heartBeat();
+        $next = new Process(static function () use ($old, $r): void {
+            if ($old->heartBeat()) {
+                return;
+            }
+            $new = $r->registerCurrent('0', 'new', 'g');
+            $new->heartBeat();
+        }, false, 0);
+        $pid = $next->start();
+        $this->reap($pid);
+        self::assertFalse($old->heartBeat());
+        $old->shutdown();
+        $row = $r->getProcessInfoList()[0];
+        self::assertSame('0', $row['processId']);
+        self::assertSame(1, $old->getGeneration());
+        self::assertSame(2, $row['generation']);
+        self::assertSame($pid, $row['pid']);
+        self::assertNull($row['shutdownAt']);
+        self::assertNotNull($row['lastHeartbeatAt']);
+    }
+
+    public function testLateWritesCannotLeakAcrossGenerations(): void
+    {
+        $table = new ProcessTable(64);
+        $pid = getmypid();
+        $registration = ['processName' => 'w', 'processGroup' => 'g', 'custom' => false];
+        for ($i = 1; $i <= 10000; ++$i) {
+            $generation = $table->register('w', $pid, $registration);
+        }
+        self::assertSame(10000, $generation);
+        self::assertCount(1, $table->all());
+        $sample = ['lastHeartbeatAt' => 123, 'memoryUsage' => 456];
+        $table->heartBeat('w', $generation, $pid, $sample);
+        $table->shutdown('w', $generation, $pid, 789);
+        // Simulate the old worker resuming between the identity check and the partial set().
+        $raw = (new ReflectionProperty($table, 'table'))->getValue($table);
+        $raw->set('w', ['heartbeatGeneration' => 9999, 'lastHeartbeatAt' => 1]);
+        $raw->set('w', ['shutdownGeneration' => 9999, 'shutdownAt' => 2]);
+        $row = $table->get('w');
+        self::assertSame(10000, $row['generation']);
+        self::assertNull($row['shutdownAt']);
+        self::assertNull($row['lastHeartbeatAt']);
+        self::assertNull($row['memoryUsage']);
+        $table->heartBeat('w', $generation, $pid, $sample);
+        self::assertSame(456, $table->get('w')['memoryUsage']);
+        $raw->set('w', ['pid' => 0]);
+        $this->throws(RuntimeException::class, fn() => $table->get('w'));
+    }
+
+    public function testCorruptRowIsReportedAndFailedShutdownStillClosesLocalReporter(): void
+    {
+        $registry = new ProcessRegistry();
+        $reporter = $registry->registerCurrent('worker', 'worker', 'http');
+        $table = $this->rawTable($registry);
+        self::assertTrue($table->set('worker', ['pid' => 0]));
+        $this->throws(RuntimeException::class, fn() => $reporter->heartBeat());
+        $this->throws(RuntimeException::class, fn() => $registry->getProcessInfo('worker'));
+        $this->throws(RuntimeException::class, fn() => $registry->getProcessInfoList());
+        $this->throws(LogicException::class, fn() => $registry->registerCurrent('worker', 'worker', 'http'));
+        $this->throws(RuntimeException::class, fn() => $reporter->shutdown());
+        self::assertTrue($table->set('worker', ['pid' => getmypid()]));
+        self::assertFalse($reporter->heartBeat());
+        $reporter->shutdown();
+        $row = $registry->getProcessInfo('worker');
+        self::assertSame(1, $row['generation']);
+        self::assertNull($row['lastHeartbeatAt']);
+        self::assertNull($row['shutdownAt']);
+    }
+
+    public function testRegistrationRejectsSourceChangeWithoutReplacingIdentity(): void
+    {
+        $table = new ProcessTable(32);
+        $source = ['processName' => 'native', 'processGroup' => 'workers', 'custom' => false];
+        $table->register('same', getmypid(), $source);
+        $before = $table->get('same');
+        $source['custom'] = true;
+        $this->throws(LogicException::class, fn() => $table->register('same', getmypid() + 1, $source));
+        self::assertSame($before, $table->get('same'));
+    }
+
+    public function testEmptyAttachmentClosesRegistrationAndCannotBeTakenOver(): void
+    {
+        $registry = new ProcessRegistry();
+        $server = $this->createMock(Server::class);
+        $server->expects(self::never())->method('addProcess');
+        $registry->attachToServer($server);
+        $this->throws(LogicException::class, fn() => $registry->addProcess($this->idle($this->config('a'))));
+        $this->throws(LogicException::class, fn() => $registry->attachToServer($server));
+        self::assertTrue($registry->registerCurrent('w', 'w', 'g')->heartBeat());
+    }
+
+    public function testPreflightLeavesRegistrationOpenButFirstAttachExceptionClosesIt(): void
+    {
+        $registry = new ProcessRegistry();
+        $config = $this->config('a');
+        $registry->addProcess($this->idle($config));
+        $config->setProcessGroup(' ');
+        $server = $this->createMock(Server::class);
+        $failure = new RuntimeException('native attach failure');
+        $server->expects(self::once())->method('addProcess')->willThrowException($failure);
+        $this->throws(InvalidArgumentException::class, fn() => $registry->attachToServer($server));
+        $config->setProcessGroup('test');
+        $registry->addProcess($this->idle($this->config('b')));
+        self::assertSame($failure, $this->throws(RuntimeException::class, fn() => $registry->attachToServer($server)));
+        $this->throws(LogicException::class, fn() => (new ProcessSupervisor($registry))->start());
+        $this->throws(LogicException::class, fn() => $registry->addProcess($this->idle($this->config('c'))));
+    }
+
+    public function testAttachStopsOnFalseAndClosesDefinitions(): void
+    {
+        $r = new ProcessRegistry();
+        foreach (['a', 'b', 'c'] as $id) {
+            $r->addProcess($this->idle($this->config($id)));
+        }
+        $server = $this->createMock(Server::class);
+        $server->expects(self::exactly(2))->method('addProcess')->willReturn(0, false);
+        $failure = $this->throws(RuntimeException::class, fn() => $r->attachToServer($server));
+        self::assertStringContainsString('[b]', $failure->getMessage());
+        $this->throws(LogicException::class, fn() => $r->attachToServer($server));
+        $this->throws(LogicException::class, fn() => $r->addProcess($this->idle($this->config('d'))));
+        self::assertTrue($r->registerCurrent('w', 'w', 'g')->heartBeat());
+    }
+
+    public function testProcessExceptionCopiesIdentityAndKeepsCause(): void
+    {
+        $process = $this->idle($this->config('id'));
+        $cause = new RuntimeException('boom', 41);
+        $error = new ProcessException($process, $cause);
+        self::assertSame('id', $error->getProcessId());
+        self::assertSame('es-test', $error->getProcessName());
+        self::assertSame('test', $error->getProcessGroup());
+        self::assertSame($process::class, $error->getProcessClass());
+        self::assertSame(getmypid(), $error->getPid());
+        self::assertSame($cause, $error->getPrevious());
+        self::assertSame(41, $error->getCode());
+        self::assertStringContainsString('RuntimeException: boom', $error->getMessage());
+    }
+}

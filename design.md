@@ -14,7 +14,7 @@
     ├── 收集定义    Task / Crontab / RPC 等调用 attach($registry)
     │               或业务直接调用 $registry->addProcess(...)
     │
-    └── 选择运行方，预检通过后由运行入口调用一次 closeRegistration()
+    └── 选择运行方，由运行入口调用一次 closeRegistration() 核对定义身份并关闭注册
         ├── Server 托管    $registry->attachToServer($server) → $server->start()
         └── 独立监管       new ProcessSupervisor($registry)
                            ├── run()           整体启动并阻塞回收
@@ -74,7 +74,7 @@
 | 独立监管 | `ProcessSupervisor` 首次启动子进程之前 |
 | 首次取得原生句柄 | 首次调用 `$process->getSwooleProcess()` 之前，无论是否已经加入 Registry |
 
-配置对象不冻结。关闭定义注册只限制 Registry 接受新定义和重复交付，不追踪对配置对象的写入。越界修改由调用者负责。首次创建句柄前及统一挂载或启动时检查组件约束，包括协程要求和 [Pipe 组合](#pipe-setters)。Socket 监听参数的合理性由调用者负责。
+配置对象不冻结。关闭定义注册只限制 Registry 接受新定义和重复交付，不追踪对配置对象的写入。[Pipe 组合](#pipe-setters)和 Socket 协程要求只在对应 Setter 中检查，创建原生句柄、挂载和启动时不再复查。调用方负责监听参数的合理性，以及越界修改、绕过 Setter 或重写 Getter 破坏约束造成的后果。
 
 **获取句柄与注册定义可以交换顺序。** `getSwooleProcess()` 延迟创建并缓存同一原生对象，独立监管回收后再次启动也复用它。`addProcess()` 检查注册是否开放、名称与分组、Key 和对象归属，通过 `bindRegistry()` 关联实例。子进程进入原生回调时再读取绑定的 Registry，避免提前取得句柄时固定了空引用。绑定不重建句柄。
 
@@ -100,7 +100,7 @@
 | 业务 Timer、连接和协程 | 由创建它们的业务代码负责。停止时先阻止新任务，再自行取消、唤醒或排空 |
 | 自定义进程的心跳 Timer | `AbstractProcess` 保存并清理自己的 Timer ID |
 | 原生 Worker 的心跳 Timer | 宿主创建并清理。`WorkerExit` 与 `WorkerStop` 复用同一清理路径 |
-| Pipe 可读监听 | 基类在关闭时撤销自己添加且仍存在的监听。业务可以提前用原生 Event 接口撤销。NONE 不注册 |
+| Pipe 可读监听 | 开启 `enablePipeEvent` 时由基类注册和清理，业务可提前撤销。关闭该选项时由业务自行管理事件 |
 | SIGTERM | 仅由自定义进程入口管理自己的处理器。登记原生 Worker 不安装信号回调 |
 
 <a id="pipe-review"></a>
@@ -121,7 +121,8 @@
 | 脱离 Registry 单独启动 | 按需 | 无自动心跳 | 由业务事件及原生事件循环决定何时退出 |
 
 - **显式配置。** Swoole 原生重定向使用 STREAM。为让配置与原生行为一致，Setter 拒绝冲突组合，不改写其他属性。详见 [Pipe 组合规则](#pipe-setters)和 [Swoole 6.2.4 进程构造](https://github.com/swoole/swoole-src/blob/v6.2.4/ext-src/swoole_process.cc#L309-L349)。
-- **回调约定。** 有可读事件就调用 `onPipeReadable($process)`，返回类型为 `void`。基类不读取数据、不判断对端是否发送或关闭，也不根据回调结果撤销监听。业务处理实际读取结果、STREAM 分帧与部分写入、DGRAM 报文、EOF 和异常，必要时自行调用 `Swoole\Event::del($process)`。基类不检查是否重写回调。开启监听却未消费数据引起的空转由业务负责。
+- **监听归属。** 开启 `enablePipeEvent` 后，业务可以调用 `Swoole\Event::del($process)` 提前撤销监听。基类在停机时只检查该 Pipe 是否仍有可读监听，不识别回调归属。业务用 `Event::set()` 替换回调或撤销后重新注册时，新监听也可能被基类移除，后果由业务承担。
+- **回调约定。** 有可读事件就调用 `onPipeReadable($process)`，返回类型为 `void`。基类不读取数据、不判断对端是否发送或关闭，也不根据回调结果撤销监听。业务处理实际读取结果、STREAM 分帧与部分写入、DGRAM 报文、EOF 和异常。基类不检查是否重写回调。开启监听却未消费数据引起的空转由业务负责。
 - **独立运行。** Supervisor 回收后再次启动同一原生句柄，沿用已有 Pipe。组件不排空、重放或隔离上一代的数据，不修复业务关闭的句柄。消息归属、其他资源及协议状态交由业务处理。参见 Swoole 6.2.4 的 [Pipe 创建](https://github.com/swoole/swoole-src/blob/v6.2.4/ext-src/swoole_process.cc#L329-L347)和 [原生启动](https://github.com/swoole/swoole-src/blob/v6.2.4/ext-src/swoole_process.cc#L704-L726)。
 - **Server 托管。** 业务主动退出后，Server 仍可能重新拉起进程。只执行一次的任务还需考虑宿主的重启策略。
 
@@ -152,6 +153,8 @@
 3. Unix/TCP 服务通过父类 `onShutDown()` 关闭已有监听。覆盖父类时如何处理见[第 9 节](#socket-lifecycle)。
 4. 即使业务关闭钩子发生异常，也通过 `finally` 继续必要的组件清理。退出兜底安装前可捕获的准备异常，由入口直接走同一清理路径。
 
+组件不检查 `Timer::clear()`、`Event::del()` 和监听 Socket 的 `close()` 返回值。返回 `false` 时继续后续流程，不重试、不补抛异常。周期心跳失效时也遵循这一约定，调用 `Timer::clear()` 后清空本地 Timer ID。释放操作直接抛出的异常按第 3.3 节处理。
+
 **不保证钩子运行在协程或活跃事件循环中。** 尤其在 PHP shutdown 阶段，业务应自行判断能否执行协程等待或异步操作。组件不创建额外的协程容器，不调用全局 `Timer::clearAll()` 或 `Event::exit()`。关闭通知与实际退出可能相隔很久，强制终止和期限由进程所有者决定。
 
 ### 3.3 异常如何传递
@@ -162,8 +165,8 @@
 | --- | --- |
 | 入口准备，包括登记、首拍、创建 Timer、安装信号或 Pipe 监听 | 中止后续准备，进入 `cleanup()`，不调用 `run()`。不强制非零退出码 |
 | `run()`、`onPipeReadable()` | 结束本次调用，不自动重试或停机。业务自行处理只剩心跳的情况 |
-| `onListenReady()` | 监听仍有效时进入接收循环 |
-| 串行 `onAccept()` | 结束当前连接回调，监听仍有效时继续接收下一个连接 |
+| `onListenReady()` | 异常已传出 `run()`，不会进入接收循环 |
+| 串行 `onAccept()` | 异常已传出 `run()`，接收循环已经结束。要继续接收连接，业务应在回调内处理异常 |
 | 并发 `onAccept()` | 结束当前连接协程。已交付的连接由业务释放 |
 | 周期心跳 | 结束本次采样，不把异常转换成 `false`，不补登记或追加重试 |
 | SIGTERM、停报或 `onShutDown()` 中的清理操作 | 按第 3.2 节继续必要的清理，不重做失败操作 |
@@ -173,9 +176,9 @@
 | `ProcessException` | 直接抛出同一对象，保留消息、错误码和已有异常链 |
 | 其他 `Throwable` | 构造一次 [ProcessException](#process-exception)，`previous` 指向钩子实际抛出的对象 |
 
-同一次传播只通知一次。负责调用业务回调的那一层处理首次分发。完成分发后，外层只负责必要清理和继续传播。不能在首次捕获时仅凭 `instanceof ProcessException` 跳过钩子。钩子抛出新异常也不递归调用自身。业务改抛其他异常时自行保留原链。准备阶段即使继续抛出也须通过 `finally` 给清理留出执行机会。
+每条独立执行链只在入口分发一次未捕获异常。同步调用沿栈向上传播，并发连接协程、心跳 Timer、Pipe 等独立回调分别在自己的入口捕获。钩子抛出的异常直接向外传播，不递归调用自身。业务改抛其他异常时自行保留原链。准备阶段即使继续抛出也须通过 `finally` 给清理留出执行机会。
 
-例如，串行 `onAccept()` 抛出 `RedisException`，钩子收到原对象并重抛。连接分发层包装一次，外层 `run()` 和 `enter()` 直接传递同一异常。若业务起初就抛出 `ProcessException`，同样通知一次，默认重抛后没有新包装。清理时独立发生的新故障另行分发。
+例如，串行 `onAccept()` 抛出 `RedisException`，业务未捕获时，异常传出监听循环和 `run()`，由 `enter()` 交给 `onException()`。钩子重抛原对象时，组件只包装一次。若业务起初就抛出 `ProcessException`，同样通知一次，默认重抛后没有新包装。清理时独立发生的新故障另行分发。
 
 **宿主自行处理的范围。** 业务自行创建的 Timer、协程及原生 Worker 事件由创建方处理。Reporter 和 ProcessTable 直接传递底层异常，不调用业务钩子，不包装 `ProcessException`。组件不全局拦截异常，也不收集多重异常。
 
@@ -192,7 +195,7 @@
 
 ### 4.1 虚拟目录与依赖
 
-运行依赖为 PHP `^8.2` 和 `ext-swoole >=6.2.0`。Composer 将 `EasySwoole\Process\` 映射到 `src/`。下列 11 个类和 1 个枚举均位于该命名空间或其子命名空间内。
+运行依赖为 PHP `^8.2` 和 `ext-swoole >=6.2.0`。Composer 将 `EasySwoole\Process\` 映射到 `src/`。下列类和枚举均位于该命名空间或其子命名空间内。
 
 ```text
 src/
@@ -205,18 +208,21 @@ src/
 ├── Exception/
 │   └── ProcessException.php    自定义进程身份、错误消息和原始异常
 ├── Internal/
-│   └── ProcessTable.php        登记换代、分组写入与代次校验
+│   ├── ProcessTable.php        登记换代、分组写入与代次校验
+│   └── Validation.php          进程 Key、名称与分组校验
 └── Socket/
-    ├── AbstractUnixProcess.php Unix Socket 服务进程
-    ├── UnixProcessConfig.php   Unix Socket 监听路径和选项
-    ├── AbstractTcpProcess.php  TCP 服务进程
-    └── TcpProcessConfig.php    TCP 监听地址、端口和选项
+    ├── AbstractSocketProcess.php 监听、分发连接与关闭监听
+    ├── AbstractUnixProcess.php   Unix Socket 服务进程
+    ├── UnixProcessConfig.php     Unix Socket 监听路径和选项
+    ├── AbstractTcpProcess.php    TCP 服务进程
+    └── TcpProcessConfig.php      TCP 监听地址、端口和选项
 ```
 
 | 谁在调用 | 需要的对象或原生能力 | 依赖如何取得 |
 | --- | --- | --- |
 | 业务进程 | `AbstractProcess`、`ProcessConfig` | 业务继承基类并在构造时传入一份配置 |
-| `ProcessConfig` | `PipeType` | 配置保存枚举，基类构造原生句柄时读取对应整数 |
+| `ProcessConfig` | `PipeType`、`Internal\Validation` | 配置自行检查 Pipe 组合，身份字段使用共用的 Key 校验和长度上限 |
+| `Internal\Validation` | PHP 字符串函数 | 仅提供身份校验和字段长度上限，供配置、Registry 与 ProcessTable 共用，无需识别具体配置类型 |
 | 主框架、Task 等组件 | `ProcessRegistry` | 主框架在 fork 前创建，同一实例通过 `attach($registry)` 传给各组件。独立应用可直接构造 |
 | `ProcessRegistry` | `AbstractProcess`、`Internal\ProcessTable`，挂载时需要 `Swoole\Server` | fork 前创建 ProcessTable。绑定自定义进程，校验登记来源，成功登记后创建 Reporter |
 | `ProcessSupervisor` | `ProcessRegistry`、`AbstractProcess`、`Swoole\Process` | 专用父进程注入 Registry。复用原生句柄启动，以本地 PID 关系发送信号、回收和分发退出事件 |
@@ -226,7 +232,8 @@ src/
 | `Internal\ProcessTable` | `Swoole\Table` | 封装单张共享表，统一登记换代、分组写入、校验和查询 |
 | 宿主 Worker 事件处理器 | `ProcessReporter`、`Swoole\Timer` | 宿主登记后自行调度心跳，退出时清理自己的 Timer |
 | Bridge 与 CLI | `ProcessRegistry` 返回的进程运行信息 | 查询端接收核验后的数据，不持有可写共享表或进程句柄 |
-| Socket 基类 | 对应的 Socket 配置、`Swoole\Coroutine\Socket` | 父进程准备配置，子进程建立监听，连接交给业务回调 |
+| `AbstractTcpProcess`、`AbstractUnixProcess` | `AbstractSocketProcess`、各自的配置、`Swoole\Coroutine\Socket` | 各自实现 `run()`，创建并绑定 Socket，向父类传递监听参数 |
+| `AbstractSocketProcess` | `AbstractProcess`、已绑定的 Socket、`backlog`、`asyncCallback` | 统一监听、分发连接和关闭监听。监听循环不读取具体配置对象 |
 
 `Task`、`Crontab`、`Rpc`、`FastCache`、`Bridge` 及框架单例均属于接入方。进程包不依赖它们。示例中的 `Throwable` 指 PHP 的 `\Throwable`，`Socket` 指 `Swoole\Coroutine\Socket`。
 
@@ -264,6 +271,7 @@ ProcessConfig
   public getPipeType(): PipeType
   public setEnablePipeEvent(bool $enabled): static
   public isEnablePipeEvent(): bool
+  private static validatePipe(PipeType $type, bool $redirect, bool $listen): void
 ```
 
 构造时校验 `processId`（最多 63 字节）。`setProcessName()` 和 `setProcessGroup()` 分别检查 256 和 128 字节上限，超长立即抛出 `InvalidArgumentException`，不截断。空字符串可作为配置初值，`addProcess()` 负责检查必填。`arg` 中传递的对象仍由业务管理。
@@ -272,7 +280,7 @@ ProcessConfig
 
 #### Pipe 与标准流重定向的组合规则
 
-`setPipeType()` 只接收 `EasySwoole\Process\PipeType`，传入裸整数等其他类型时 PHP 抛出 `TypeError`。仅在构造 `Swoole\Process` 时通过 `$config->getPipeType()->value` 取得原生整数。每个 Setter 只修改自己的属性，先校验目标组合。组合冲突时抛出 `InvalidArgumentException`，三个属性均保留原值。
+`setPipeType()` 只接收 `EasySwoole\Process\PipeType`，传入裸整数等其他类型时 PHP 抛出 `TypeError`。仅在构造 `Swoole\Process` 时通过 `$config->getPipeType()->value` 取得原生整数。三个 Setter 都先调用私有方法 `validatePipe()` 检查目标组合，通过后只修改自己的属性。组合冲突时抛出 `InvalidArgumentException`，三个属性均保留原值。
 
 | 当前或目标 Pipe 类型 | 可选标准流重定向 | 可选可读监听 |
 | --- | --- | --- |
@@ -300,7 +308,9 @@ abstract AbstractProcess
   protected onException(Throwable $throwable): void
 
   @internal bindRegistry(ProcessRegistry $registry): void
+  @internal final protected dispatchException(Throwable $throwable): void
   private enter(Swoole\Process $process): void
+  private heartbeatTick(int $timerId): void
   private cleanup(): void
 ```
 
@@ -312,6 +322,7 @@ abstract AbstractProcess
 | `onException($throwable)` | 同一次传播只交付一次原始异常对象 | 正常返回表示已处理。默认重抛，组件按类型决定是否包装。见第 3.3 节 |
 
 - `enter()` 按第 2 节顺序完成登记、立即采样、创建心跳 Timer、安装回调并进入业务。脱离 Registry 时跳过登记和心跳。
+- `heartbeatTick()` 只处理周期心跳。采样抛错时交给 `dispatchException()`，首拍异常仍由 `enter()` 按入口准备失败处理。
 - `cleanup()` 按第 3 节停止组件事件、通知 Reporter 和业务，并释放基类资源。它可以在 `run()` 仍在执行时被调用。防重入标记为私有，业务自行维护其停机状态。[示例 B](#example-b) 展示消费者的停机过程。
 
 **停报只影响心跳。** 首拍返回 `false` 时跳过 Timer，照常安装其他回调并调用 `run()`。周期心跳返回 `false` 时撤销自己的 Timer 并清空本地 ID。两种情况都不调用 `cleanup()`，不影响 Pipe、Socket 或业务协程。真正关闭时跳过已撤销的 Timer，其他清理照常执行。
@@ -344,7 +355,7 @@ ProcessRegistry
 ```
 
 - `addProcess()` 先检查注册是否开放，再校验并绑定定义。缺少有效名称或分组抛出 `InvalidArgumentException`。注册已关闭、Key 被占用或进程对象已绑定时抛出 `LogicException`。
-- `closeRegistration()` 只供两个运行入口在父进程内调用。首次将标记置为 `true`，再次调用抛出 `LogicException`。不提供重新开放注册的方法，详见[第 8.3 节](#registration-boundary)。
+- `closeRegistration()` 只供两个运行入口在父进程内调用。首次核对所有定义的 Key、名称和分组，通过后将标记置为 `true`，再次调用抛出 `LogicException`。不提供重新开放注册的方法，详见[第 8.3 节](#registration-boundary)。
 - `attachToServer()` 通过预检后关闭注册，逐个提交定义。严格判断 `Server::addProcess() === false`，返回编号 `0` 表示成功。失败立即中断，不保存编号或已交付列表，不回滚、不重试，不等待 Server 启动。整体就绪由业务自行标记。
 
 #### 运行时登记
@@ -534,19 +545,21 @@ Registry 在 fork 前创建内部表。整个类标记为 `@internal`，所有�
   register(string $processId, int $pid, array $registration): int
   heartBeat(string $processId, int $generation, int $pid, array $sample): bool
   shutdown(string $processId, int $generation, int $pid, int $atMs): void
+  exists(string $processId): bool
   get(string $processId): ?array
   all(): array
 ```
 
 - `register()` 校验来源、确定下一代并重置本代数据，返回新代次。外部不得指定代次。
 - `heartBeat()` 和 `shutdown()` 写前核对原身份，只写各自负责的字段。身份失配时前者返回 `false`，后者直接结束。匹配时前者提交成功返回 `true`，后者完成写入后无返回值。底层写入失败均抛出异常。
+- `exists()` 直接调用 `Swoole\Table::exists()` 判断 Key 是否存在。调用入口已校验 Key。`addProcess()` 用它检查共享表占用情况，无需读取和转换整行数据。`read()` 也复用该方法。实际登记时仍由 `register()` 核对已有行的来源。
 - `get()` 和 `all()` 共用第 4.4 节的字段与校验规则，分别返回一条信息和按 Key 索引的列表。内部存储见[第 5 节](#single-table)。
 
 <a id="socket-api"></a>
 
 ### 4.9 Socket · Unix 与 TCP 服务
 
-四个类均在 `EasySwoole\Process\Socket` 下。监听地址 `socketFile`、`host` 和 `port` 在构造时确定，仅提供 Getter。以下只列新增或覆盖的方法，其余见 4.2 和 4.3。
+五个类均在 `EasySwoole\Process\Socket` 下。两种配置各自直接继承 `ProcessConfig`，独立维护协程约束、监听队列长度和连接分发选项。监听地址 `socketFile`、`host` 和 `port` 在构造时确定，仅提供 Getter。以下只列新增或覆盖的方法，其余见 4.2 和 4.3。
 
 ```text
 UnixProcessConfig extends ProcessConfig
@@ -570,25 +583,25 @@ TcpProcessConfig extends ProcessConfig
   public setAsyncCallback(bool $enabled): static
   public isAsyncCallback(): bool
 
-abstract AbstractUnixProcess extends AbstractProcess
+abstract AbstractSocketProcess extends AbstractProcess
   private ?Socket $socketServer = null
+  protected listen(Socket $server, int $backlog, bool $asyncCallback): void
+  protected getSocketServer(): Socket
+  protected onListenReady(): void
+  protected abstract onAccept(Socket $client): void
+  protected onShutDown(): void
+  private acceptInCoroutine(Socket $client): void
+  @internal protected socketError(string $operation, Socket $socket): RuntimeException
+
+abstract AbstractUnixProcess extends AbstractSocketProcess
   public __construct(UnixProcessConfig $config)
   public getConfig(): UnixProcessConfig
   protected run(mixed $arg): void
-  protected getSocketServer(): Socket
-  protected onListenReady(): void
-  protected abstract onAccept(Socket $client): void
-  protected onShutDown(): void
 
-abstract AbstractTcpProcess extends AbstractProcess
-  private ?Socket $socketServer = null
+abstract AbstractTcpProcess extends AbstractSocketProcess
   public __construct(TcpProcessConfig $config)
   public getConfig(): TcpProcessConfig
   protected run(mixed $arg): void
-  protected getSocketServer(): Socket
-  protected onListenReady(): void
-  protected abstract onAccept(Socket $client): void
-  protected onShutDown(): void
 ```
 
 两种配置都要求 `enableCoroutine = true`。各自覆盖 `setEnableCoroutine()`，传入 `false` 时立即抛出异常。`backlog` 默认 2048。调用者保证 `host`、`port`、`socketFile` 和 `backlog` 适合运行环境。构造、Setter 及预检不额外验证地址格式、端口范围、路径长度或 backlog 取值，也不修正输入。实际设置、绑定和监听失败按第 3.3 节处理。
@@ -819,7 +832,7 @@ $server->start();
 
 ##### 示例 G · Unix 路径与 TCP 动态端口
 
-业务提供 `LocalTaskProcess` 和 `ApiProcess`，分别继承 Unix 和 TCP 服务基类并实现 `onAccept()`。`$runtimeDir` 由应用管理，`tasks.sock` 只供这个逻辑进程使用。
+业务提供 `LocalTaskProcess` 和 `ApiProcess`，分别继承 `AbstractUnixProcess` 和 `AbstractTcpProcess`，实现共同基类声明的 `onAccept()`。两者沿用各自父类的 `run()` 即可启动监听。`$runtimeDir` 由应用管理，`tasks.sock` 只供这个逻辑进程使用。
 
 ```php
 use EasySwoole\Process\Socket\UnixProcessConfig;
@@ -896,7 +909,7 @@ $registry->attachToServer($server);
 $server->start();
 ```
 
-基类在 `run()` 前安装可读监听，业务自行读写并处理收发结果。写入成功不代表对端已消费。若收件方自行创建读者，省略 `setEnablePipeEvent(true)`。若改用 STREAM，业务负责分帧和 EOF。
+基类在 `run()` 前安装可读监听，业务自行读写并处理收发结果。写入成功不代表对端已消费。若收件方需要自行注册、替换和撤销监听，省略 `setEnablePipeEvent(true)`，由业务管理整个事件生命周期。若改用 STREAM，业务负责分帧和 EOF。
 
 **另一种用途是重定向标准流。** 下面是独立配置，和上面的数据报监听分开使用。
 
@@ -999,7 +1012,7 @@ if (!$supervisor->wait() && $supervisor->hasChildren()) {
 
 ##### 示例 K · 宿主驱动非阻塞回收与关闭超时处理
 
-此例独立于示例 I、J。宿主已有调度机制和停机入口，专用父进程在允许 fork 的上下文中调用以下操作。业务负责计时、决定哪些 Key 已超时，以及处理抛出的异常。
+此例独立于示例 I、J。宿主的异步停机回调只记录请求。专用父进程在允许 fork 的上下文中串行调用 `$poll()`，每次等待前检查请求。业务负责计时、决定哪些 Key 已超时，以及处理抛出的异常。
 
 ```php
 use EasySwoole\Process\ProcessSupervisor;
@@ -1007,14 +1020,18 @@ use EasySwoole\Process\ProcessSupervisor;
 $supervisor = new ProcessSupervisor($registry);
 $supervisor->start();
 
-$beginShutdown = static function () use ($supervisor): void {
-    $supervisor->shutdown();
+$shutdownRequested = false;
+$requestShutdown = static function () use (&$shutdownRequested): void {
+    $shutdownRequested = true;
 };
 
-$poll = static function (array $expiredIds = []) use ($supervisor): bool {
-    while ($supervisor->wait(false)) {
-        // 每次 true 表示已处理一个受管退出，未知 PID 由 wait 内部跳过
-    }
+$poll = static function (array $expiredIds = []) use ($supervisor, &$shutdownRequested): bool {
+    do {
+        if ($shutdownRequested) {
+            $shutdownRequested = false;
+            $supervisor->shutdown();
+        }
+    } while ($supervisor->wait(false));
     foreach ($expiredIds as $processId) {
         $supervisor->kill($processId);
     }
@@ -1025,7 +1042,7 @@ $poll = static function (array $expiredIds = []) use ($supervisor): bool {
 | 宿主收到的事件 | 调用 | 含义 |
 | --- | --- | --- |
 | 常规调度 | `$poll()` | 本轮没有退出结果时结束轮询。本地仍有子进程时返回 `true` |
-| 整体停机请求 | `$beginShutdown()` | 禁止后续启动，向仍需通知的子进程发送 SIGTERM。继续调度回收 |
+| 整体停机请求 | `$requestShutdown()` | 只设置标记。主循环下一次检查时调用 `shutdown()`，禁止后续启动并继续回收 |
 | 业务判定 `orders/0` 超时 | `$poll(['orders/0'])` | 先回收已经退出的子进程。目标仍待回收时才对它请求强杀 |
 | 后续调度 | `$poll()` | 继续回收，包括被强杀的子进程。整体关闭期间返回 `false` 时结束监管 |
 
@@ -1204,8 +1221,8 @@ Reporter 保存只有连续采样才能得到的延迟信息。调用方依据�
 注册定义与运行时登记是两个独立操作。父进程收集定义后选择一种运行方式。仅观测原生 Worker 时可直接登记，无需启动监管器。
 
 ```text
-Server       attachToServer()   → 预检 → closeRegistration() → 逐个交给 Server
-Supervisor   start() 或 run()    → 预检 → closeRegistration() → 确认父进程 PID → 逐个启动
+Server       attachToServer() → closeRegistration() → 逐个交给 Server
+Supervisor   start() 或 run() → 检查环境及非空集合 → closeRegistration() → 确认父进程 PID → 逐个启动
 ```
 
 Registry 通过唯一的私有标记 `$registrationClosed` 记录是否还能添加和交付定义。初值为 `false`。包内 `closeRegistration()` 首次调用将其设为 `true`，再次调用抛出 `LogicException`。没有重新开放注册的方法。该标记只在同一父进程的同一 Registry 实例内生效，不跨 fork 同步，也不表示进程已经启动成功。
@@ -1218,7 +1235,7 @@ Registry 通过唯一的私有标记 `$registrationClosed` 记录是否还能添
 | `registerCurrent()`、`registerProcess()`、查询及上报 | 按各自的登记和身份约束执行 | 约束不变 |
 | 单独启动或回收后重启已有定义 | 尚未接管，不能执行 | 仅由已接管的监管父进程操作，不再调用 `closeRegistration()` |
 
-**预检和失败边界。** 两个入口检查配置组合和定义归属，不预估共享表剩余容量。独立监管还检查运行环境并要求定义非空。Server 可挂载空集合。预检失败时注册仍开放。通过预检并关闭注册后，即使第一次提交失败、只启动部分进程或成功挂载空集合，都不重新开放。配置对象本身不冻结。
+**预检和失败边界。** 两个入口共用 `closeRegistration()`，逐个核对注册 Key 与配置 ID 是否一致，并校验身份字段。不复查 Pipe 组合和 Socket 协程开关，不预估共享表剩余容量。独立监管还检查运行环境并要求定义非空。Server 可挂载空集合。预检失败时注册仍开放。通过预检并关闭注册后，即使第一次提交失败、只启动部分进程或成功挂载空集合，都不重新开放。配置对象本身不冻结。
 
 **Server 挂载。** 顺序交付 A、B、C、D 时，A 返回编号 `0` 代表成功。C 返回 `false` 时抛出标明 C 身份的 `RuntimeException`，C 直接抛错则原样传播。两者均停止提交 D。A、B 可能已经生效，Registry 不记录已交付集合，不回滚、不重试。后续处置和业务就绪由宿主决定。参见 Swoole 6.2.4 的 [编号分配](https://github.com/swoole/swoole-src/blob/v6.2.4/src/server/master.cc#L1765-L1774)和 [addProcess 返回值](https://github.com/swoole/swoole-src/blob/v6.2.4/ext-src/swoole_server.cc#L2625-L2636)。
 
@@ -1241,6 +1258,8 @@ Registry 通过唯一的私有标记 `$registrationClosed` 记录是否还能添
 <a id="supervisor-exit"></a>
 
 ### 8.4 父进程等待、回收与退出决策
+
+**串行调用约定。** 业务负责串行执行同一 Supervisor 的启动、回收和控制操作。异步信号或其他并发回调不得打断正在执行的管理方法并直接调用另一个管理方法。组件不为业务异步重入提供保护。例如重启期间收到停机信号，当前启动可以先完成，主循环随后调用 `shutdown()`，将刚建立监管关系的子进程一并纳入关闭。同步执行的 `onProcessExit()` 仍可按下述约定发起关闭。
 
 独立运行的专用父进程只安排一个回收执行方。[原生 Process::wait()](https://github.com/swoole/swoole-src/blob/v6.2.4/ext-src/swoole_process.cc#L358-L374) 使用 [waitpid(-1, …)](https://github.com/swoole/swoole-src/blob/v6.2.4/include/swoole_process_pool.h#L114-L118)，可能取得任意直接子进程的退出结果。不能混入由其他组件独立回收的子进程，宿主也不能在另一处同时执行原生回收。
 
@@ -1334,12 +1353,15 @@ Registry 通过唯一的私有标记 `$registrationClosed` 记录是否还能添
 
 ### 9.1 监听、分发与业务扩展
 
-`AbstractUnixProcess` 和 `AbstractTcpProcess` 分别接收专用配置。两者均要求协程环境。业务实现 `onAccept(Socket $client)`，可覆盖 `onListenReady()`。服务基类的 `run()` 可以重写，业务如需内置监听循环，自行决定何时调用 `parent::run($arg)`。遗漏父类调用，组件不会自动补启动。
+`AbstractUnixProcess` 和 `AbstractTcpProcess` 分别接收专用配置，在各自的 `run()` 中创建并绑定 Socket。绑定成功后，调用 `$this->listen($server, $config->getBacklog(), $config->isAsyncCallback())`。`AbstractSocketProcess` 按传入的参数启动监听并分发连接，整个监听循环沿用启动时的分发方式。
+
+两者均要求协程环境。业务实现 `onAccept(Socket $client)`，可覆盖 `onListenReady()`。服务基类的 `run()` 可以重写，业务如需内置监听循环，自行决定何时调用 `parent::run($arg)`。遗漏父类调用，组件不会自动补启动。
 
 - 在子进程内绑定并监听，成功后调用 `onListenReady()`。业务可通过 `getSocketServer()` 访问原生监听 Socket。`onAccept()` 收到的是单个客户端连接。
-- `asyncCallback` 默认为 `true`，每个连接在独立协程执行。设为 `false` 时在监听协程串行处理。已交付的客户端由业务负责关闭。创建协程失败时，组件关闭尚未交付的客户端。需要隔离连接异常时由业务在 `onAccept()` 内处理，协程中未捕获的异常可能导致进程退出。临时接收错误允许恢复，资源耗尽时退避。
+- `asyncCallback` 默认为 `true`，每个连接在独立协程执行。设为 `false` 时在监听协程串行处理。已交付的客户端由业务负责关闭。需要隔离连接异常时由业务在 `onAccept()` 内处理，协程中未捕获的异常可能导致进程退出。临时接收错误允许恢复，接收时资源耗尽则退避。
+- `Coroutine::create()` 抛出的异常原样向上传播，返回 `false` 时抛出 `RuntimeException`。分发失败时组件不主动关闭客户端或监听 Socket，不重试、不降级。异常传播至进程入口时按第 3.3 节处理。业务吞掉异常后自行负责监听和进程的后续处理。
 - 两类服务的 `backlog` 均默认 2048。调用者负责参数合理性，组件不额外校验地址、端口、路径长度和 backlog 范围。设置选项、绑定或监听失败时报告错误，不更改参数重试。
-- 监听循环遇到不可恢复的错误或业务回调抛错时，按[统一异常流程](#process-errors)处理。已处理的串行连接异常只结束当前回调，仍可继续接收下一连接。监听本身失败时不自动重建。主动关闭监听唤醒 `accept()` 属于正常收尾。
+- `onListenReady()` 和串行 `onAccept()` 直接在监听协程中调用。异常传出 `run()` 后，按[统一异常流程](#process-errors)处理。即使业务在 `onException()` 中吞掉异常，组件也不恢复监听、不主动关闭监听或终止进程，后续处置由业务负责。并发连接的异常在各自的协程入口分发。主动关闭监听唤醒 `accept()` 属于正常收尾。
 
 ### 9.2 TCP 地址族、端口复用与动态端口
 
@@ -1363,7 +1385,7 @@ Registry 通过唯一的私有标记 `$registrationClosed` 记录是否还能添
 
 ### 9.4 关闭与初始化交错
 
-两个 Socket 基类各自保存私有的 `?Socket $socketServer`。父类 `onShutDown()` 先把 `$this->socketServer` 保存到局部变量 `$server`，再将 `$this->socketServer` 置为 `null`，最后执行 `$server?->close()`。没有监听时跳过关闭。即使 `close()` 立即唤醒等待中的 `accept()`，协程也能看到空引用并正常结束。清理不调用 `getSocketServer()`，不增加停机标记。
+`AbstractSocketProcess` 为每个实例保存私有的 `?Socket $socketServer`。`onShutDown()` 先把 `$this->socketServer` 保存到局部变量 `$server`，再将 `$this->socketServer` 置为 `null`，最后执行 `$server?->close()`。没有监听时跳过关闭。即使 `close()` 立即唤醒等待中的 `accept()`，协程也能看到空引用并正常结束。清理不调用 `getSocketServer()`，不增加停机标记。
 
 第一次和后续每次调用 `accept()` 前都检查监听引用。若 `onListenReady()` 或串行 `onAccept()` 在协程挂起期间收到停机通知，恢复后看到引用已清空就结束循环。正在等待的 `accept()` 因主动关闭而返回也按正常收尾处理。
 
@@ -1405,7 +1427,7 @@ Registry 通过唯一的私有标记 `$registrationClosed` 记录是否还能添
 | 采样基线与空值 | 首拍延迟在表内为 `-1`，查询为 `null`。准时的下一拍延迟为 `0`，最大值也为 `0` 并记录发生时间。两拍相隔 10 秒时延迟为 9900 ms，恢复后最大值保留 |
 | 底层故障 | 登记、心跳、关闭或查询失败时异常可见，无自动补登记和重试。模拟宿主自行捕获写入异常后再次采样，验证采用上次实际回调的本地基线 |
 | 入口准备失败 | 登记前失败不新增行，登记后失败保留代次。钩子返回或重抛都不执行 `run()`，都进入清理并通知一次。钩子返回时不人为强制退出码 |
-| 业务异常 | `run()`、Pipe、串行及并发 `onAccept()` 抛错时钩子只收到一次原始对象。已处理的串行连接异常不终止监听。钩子重抛普通异常只包装一次，`previous` 为钩子抛出的对象 |
+| 业务异常 | 同步 Socket 异常传出 `run()` 后才通知钩子，吞掉异常不恢复接收循环。并发连接协程和 Pipe 回调分别在入口通知。每个异常只通知一次，钩子重抛普通异常只包装一次，`previous` 为钩子抛出的对象 |
 | 主动抛出进程异常 | 业务直接抛出 `ProcessException` 也交付钩子一次。钩子重抛同一对象或改抛另一个 `ProcessException` 时，外层拿到钩子抛出的原对象，不递归、不重复包装 |
 | 主动退出 | 区分入口返回、PHP `exit()` 及原生直接终止。捕获到异常则走一次分发，直接终止不要求关闭钩子执行 |
 | 异常定位与清理 | 仅自定义子进程的钩子外层创建进程异常。核对类名、ID、名称、分组、当前 PID、异常链和消息。整数错误码沿用，非整数为 `0`。清理抛错仍给关闭钩子执行机会 |
