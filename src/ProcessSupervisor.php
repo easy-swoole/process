@@ -5,25 +5,21 @@ declare(strict_types=1);
 namespace EasySwoole\Process;
 
 use Closure;
+use EasySwoole\Process\Internal\ProcessIntent;
 use InvalidArgumentException;
 use LogicException;
 use RuntimeException;
-use Swoole\Coroutine;
 use Swoole\Process;
 use Throwable;
 
 class ProcessSupervisor
 {
-    private const RESTART = 'restart';
-    private const STOP = 'stop';
-    private const KILL = 'kill';
-
     private ?int $ownerPid = null;
     private bool $closing = false;
     private ?Closure $exitCallback = null;
     private ?string $deciding = null;
 
-    /** @var array<array-key, array{pid:int, intent:?string}> */
+    /** @var array<array-key, array{pid:int, intent:?ProcessIntent}> */
     private array $children = [];
 
     /** @var array<int, string> */
@@ -47,7 +43,6 @@ class ProcessSupervisor
 
     public function start(): void
     {
-        $this->checkEnvironment();
         $definitions = $this->registry->getProcessList();
         if (!$definitions) {
             throw new LogicException('Cannot supervise an empty registry.');
@@ -88,7 +83,7 @@ class ProcessSupervisor
             } finally {
                 $this->deciding = null;
             }
-            if (!$this->closing && ($intent === self::RESTART || ($intent === null && $restart))) {
+            if (!$this->closing && ($intent === ProcessIntent::RESTART || ($intent === null && $restart))) {
                 $this->startProcess($id);
             }
             return true;
@@ -127,17 +122,17 @@ class ProcessSupervisor
 
     public function stop(string $processId): bool
     {
-        return $this->request($processId, self::STOP);
+        return $this->request($processId, ProcessIntent::STOP);
     }
 
     public function kill(string $processId): bool
     {
-        return $this->request($processId, self::KILL);
+        return $this->request($processId, ProcessIntent::KILL);
     }
 
     public function restart(string $processId): bool
     {
-        return $this->request($processId, self::RESTART);
+        return $this->request($processId, ProcessIntent::RESTART);
     }
 
     public function shutdown(): void
@@ -159,9 +154,7 @@ class ProcessSupervisor
 
     private function launch(string $processId, AbstractProcess $process): int
     {
-        $handle = $process->getSwooleProcess();
-        $this->checkEnvironment();
-        $pid = $handle->start();
+        $pid = $process->getSwooleProcess()->start();
         if (!is_int($pid) || $pid <= 0) {
             throw new RuntimeException("Process::start() failed for [$processId] [" . $process::class . '].');
         }
@@ -170,24 +163,27 @@ class ProcessSupervisor
         return $pid;
     }
 
-    private function request(string $id, string $intent): bool
+    private function request(string $id, ProcessIntent $intent): bool
     {
         $this->requireOwner();
         if (!isset($this->children[$id])) {
             return false;
         }
         $current = $this->children[$id]['intent'];
-        if ($intent === self::RESTART && ($this->closing || $current === self::STOP || $current === self::KILL)) {
+        if (
+            $intent === ProcessIntent::RESTART
+            && ($this->closing || $current === ProcessIntent::STOP || $current === ProcessIntent::KILL)
+        ) {
             return false;
         }
-        if ($intent === $current || $current === self::KILL) {
+        if ($intent === $current || $current === ProcessIntent::KILL) {
             return true;
         }
 
         // A pending restart already sent SIGTERM. Cancelling it needs no second signal.
-        if ($current === null || $intent === self::KILL) {
+        if ($current === null || $intent === ProcessIntent::KILL) {
             $pid = $this->children[$id]['pid'];
-            $signal = $intent === self::KILL ? SIGKILL : SIGTERM;
+            $signal = $intent === ProcessIntent::KILL ? SIGKILL : SIGTERM;
             if (!Process::kill($pid, $signal)) {
                 $process = $this->definition($id);
                 throw new RuntimeException("Failed to send signal $signal to [$id] [" . $process::class . "] PID $pid.");
@@ -206,17 +202,6 @@ class ProcessSupervisor
     {
         if ($this->ownerPid !== getmypid()) {
             throw new LogicException('Only the supervising parent can perform this operation.');
-        }
-    }
-
-    private function checkEnvironment(): void
-    {
-        if (PHP_SAPI !== 'cli' || Coroutine::getCid() >= 0) {
-            throw new LogicException('Start supervised processes from CLI outside a coroutine.');
-        }
-        // swoole_fork() treats an active async thread pool as a fatal error.
-        if ((Coroutine::stats()['aio_worker_num'] ?? 0) > 0) {
-            throw new LogicException('Cannot fork while the parent has active Swoole async threads.');
         }
     }
 }

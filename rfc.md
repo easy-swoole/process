@@ -258,14 +258,16 @@ ProcessSupervisor
 
 ### 7.2 监管权与首次启动
 
-1. `start()` 在专用父进程中检查运行环境并要求定义集合非空。这两项检查失败时注册仍开放。
+1. `start()` 在专用父进程中读取自定义进程定义。集合为空时抛出 `LogicException`，尚未关闭的注册仍然开放。
 2. 调用一次 `closeRegistration()` 关闭注册并记录监管父进程的 PID。此后即使首个句柄创建失败也不恢复注册。重复整体启动、其他 Supervisor 接管同一 Registry 或切换到 Server 挂载都抛出 `LogicException`。
 3. 按定义逐个取得原生句柄并调用 `Swoole\Process::start()`。每次成功立即记录 Key、PID 及其对应关系。全部发起后返回，不等登记、首拍或业务就绪，不进入回收循环。
 4. 例如 A、B 已启动，C 启动失败，立即抛错，不再启动 D。保留 A、B 的本地监管关系，不自动回滚。调用方可继续回收、整体关闭，或对 C、D 分别调用 `startProcess()`。
 
-监管状态只存在于父进程本地。按 Key 保存尚未回收的 PID 和管理意图，按 PID 反查 Key，另记监管父进程 PID 与整体关闭标记。定义和原生句柄从 Registry 取得。控制与回收前核对当前实际 PID，子进程不能通过 fork 继承的对象操作兄弟进程。未接管或调用进程不符时抛出 `LogicException`。
+监管状态只存在于父进程本地。按 Key 保存尚未回收的 PID 和管理意图，按 PID 反查 Key，另记监管父进程 PID 与整体关闭标记。管理意图使用内部纯枚举 `Internal\ProcessIntent`，取值为 `RESTART`、`STOP` 或 `KILL`。`null` 表示尚无管理请求。定义和原生句柄从 Registry 取得。控制与回收前核对当前实际 PID，子进程不能通过 fork 继承的对象操作兄弟进程。未接管或调用进程不符时抛出 `LogicException`。
 
-**运行环境。** 首次启动和之后每次拉起均须满足原生 fork 条件。父进程在协程外启动子进程，避免使用会阻止后续 fork 的异步线程能力。子进程是否开启协程仍由自己的配置决定。Swoole 6.2.4 的 [原生启动](https://github.com/swoole/swoole-src/blob/v6.2.4/ext-src/swoole_process.cc#L704-L726)调用 [swoole_fork()](https://github.com/swoole/swoole-src/blob/v6.2.4/src/core/base.cc#L289-L313)，底层遇到系统 fork 失败可能自行等待和重试。组件不另加重试，也不承诺原生调用立即返回。
+**调用方负责每次 fork 的运行环境。** 首次启动、手动启动和回收后重新拉起，都须由专用 CLI 父进程在协程外执行，并确保没有阻止 fork 的 Swoole 异步线程。Supervisor 不检查 SAPI、协程上下文或异步线程状态。违反原生限制可能导致监管父进程直接退出。子进程是否开启协程仍由自己的配置决定。
+
+Swoole 6.2.4 的 [原生启动](https://github.com/swoole/swoole-src/blob/v6.2.4/ext-src/swoole_process.cc#L704-L726)调用 [swoole_fork()](https://github.com/swoole/swoole-src/blob/v6.2.4/src/core/base.cc#L289-L313)，底层遇到系统 fork 失败可能自行等待和重试。组件不另加重试，也不承诺原生调用立即返回。
 
 ### 7.3 单次回收与组合运行
 
@@ -369,7 +371,7 @@ $drain = static function (array $expiredIds = []) use ($supervisor, &$shutdownRe
 | 场景 | 应验证的结果 |
 | --- | --- |
 | 定义与运行方 | 同类多实例独立管理。名称和分组必填。取得句柄与注册先后均可。两个运行入口共用一次关闭注册的机会 |
-| 注册关闭 | Supervisor 初次检查环境或空集合失败仍可追加。关闭注册后即使创建句柄、挂载或启动失败，也不可追加或切换运行方。已有定义仍可重新拉起，原生 Worker 可继续登记 |
+| 注册关闭 | Supervisor 首次启动因定义集合为空而失败时仍可追加。关闭注册后即使创建句柄、挂载或启动失败，也不可追加或切换运行方。已有定义仍可重新拉起，原生 Worker 可继续登记 |
 | 挂载失败 | 编号 `0` 成功。`false` 或抛错立即中断，父进程不包装 `ProcessException`。无重试、回滚或已挂载列表 |
 | 强制心跳与停报 | 无 Pipe、空入口时仍按 100 ms 调度。首拍失配仍进入业务，周期失配只撤销心跳。脱离 Registry 且无持续事件时可自然退出 |
 | Pipe 与异常 | 注册或首次取句柄时校验最终组合，以先发生者为准，冲突消息包含 Key、类名和原因。每个独立入口对本次捕获的 `ProcessException` 通知一次，钩子重抛时保持同一对象 |
