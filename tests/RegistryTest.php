@@ -173,6 +173,46 @@ final class RegistryTest extends ProcessTestCase
         $this->throws(LogicException::class, fn() => $r->registerCurrent($id, 'new', 'g'));
     }
 
+    public function testLookupDoesNotValidateRegistrationInputOrAliasOverlongKeys(): void
+    {
+        $registry = new ProcessRegistry(32);
+        $id = str_repeat('q', 63);
+        $registry->registerCurrent($id, 'worker', 'http');
+        foreach (['', '　', "a\0b", $id . '1', $id . '178'] as $missing) {
+            self::assertNull($registry->getProcessInfo($missing));
+        }
+        self::assertSame($id, $registry->getProcessInfo($id)['processId']);
+        $this->throws(InvalidArgumentException::class, fn() => $registry->registerCurrent($id . '1', 'w', 'g'));
+    }
+
+    public function testInheritedReporterCannotStopOrSampleTheParent(): void
+    {
+        $registry = new ProcessRegistry(32);
+        $reporter = $registry->registerCurrent('parent', 'worker', 'http');
+        $before = $registry->getProcessInfo('parent');
+        $child = new Process(static function () use ($reporter): void {
+            $reporter->heartBeat();
+            $reporter->shutdown();
+        }, false, 0);
+        $exit = $this->reap($child->start());
+        self::assertSame(0, $exit['code']);
+        self::assertSame($before, $registry->getProcessInfo('parent'));
+        self::assertTrue($reporter->heartBeat());
+        $reporter->shutdown();
+        self::assertNotNull($registry->getProcessInfo('parent')['shutdownAt']);
+    }
+
+    public function testMissingRegistrationDiffersFromAnUnknownLookup(): void
+    {
+        $registry = new ProcessRegistry(32);
+        $reporter = $registry->registerCurrent('worker', 'worker', 'http');
+        self::assertTrue($this->rawTable($registry)->del('worker'));
+        self::assertNull($registry->getProcessInfo('worker'));
+        $this->throws(RuntimeException::class, $reporter->heartBeat(...));
+        $this->throws(RuntimeException::class, $reporter->shutdown(...));
+        self::assertFalse($reporter->heartBeat());
+    }
+
     public function testOverlappingWorkersRejectOldReporterAndInheritedPid(): void
     {
         $r = new ProcessRegistry();
@@ -209,8 +249,8 @@ final class RegistryTest extends ProcessTestCase
         self::assertSame(10000, $generation);
         self::assertCount(1, $table->all());
         $sample = ['lastHeartbeatAt' => 123, 'memoryUsage' => 456];
-        $table->heartBeat('w', $generation, $pid, $sample);
-        $table->shutdown('w', $generation, $pid, 789);
+        $table->heartBeat('w', $generation, $sample);
+        $table->shutdown('w', $generation, 789);
         // Simulate the old worker resuming between the identity check and the partial set().
         $raw = (new ReflectionProperty($table, 'table'))->getValue($table);
         $raw->set('w', ['heartbeatGeneration' => 9999, 'lastHeartbeatAt' => 1]);
@@ -220,10 +260,27 @@ final class RegistryTest extends ProcessTestCase
         self::assertNull($row['shutdownAt']);
         self::assertNull($row['lastHeartbeatAt']);
         self::assertNull($row['memoryUsage']);
-        $table->heartBeat('w', $generation, $pid, $sample);
+        $table->heartBeat('w', $generation, $sample);
         self::assertSame(456, $table->get('w')['memoryUsage']);
         $raw->set('w', ['pid' => 0]);
         $this->throws(RuntimeException::class, fn() => $table->get('w'));
+    }
+
+    public function testMatchingReporterChecksOwnershipWhileReadsAndRegistrationCheckFullIdentity(): void
+    {
+        $table = new ProcessTable(32);
+        $registration = ['processName' => 'worker', 'processGroup' => 'http', 'custom' => false];
+        $generation = $table->register('w', getmypid(), $registration);
+        $raw = (new ReflectionProperty($table, 'table'))->getValue($table);
+        // Only metadata is damaged. The writer still owns this PID and generation.
+        $raw->set('w', ['registeredAt' => 0]);
+        self::assertTrue($table->heartBeat('w', $generation, ['lastHeartbeatAt' => 123]));
+        $table->shutdown('w', $generation, 456);
+        self::assertSame(456, $raw->get('w', 'shutdownAt'));
+        $this->throws(RuntimeException::class, fn() => $table->get('w'));
+        $this->throws(RuntimeException::class, $table->all(...));
+        $this->throws(RuntimeException::class, fn() => $table->register('w', getmypid(), $registration));
+        self::assertSame($generation, $raw->get('w', 'generation'));
     }
 
     public function testCorruptRowIsReportedAndFailedShutdownStillClosesLocalReporter(): void
@@ -272,10 +329,14 @@ final class RegistryTest extends ProcessTestCase
     {
         $registry = new ProcessRegistry();
         $registry->addProcess($this->idle($this->config('a')));
-        $registry->addProcess($this->idle($this->config('b')->setEnablePipeEvent(true)));
+        $invalid = $this->idle($this->config('b')->setEnablePipeEvent(true));
+        $registry->addProcess($invalid);
         $server = $this->createMock(Server::class);
         $server->expects(self::once())->method('addProcess')->willReturn(0);
-        $this->throws(InvalidArgumentException::class, fn() => $registry->attachToServer($server));
+        $error = $this->throws(InvalidArgumentException::class, fn() => $registry->attachToServer($server));
+        self::assertStringContainsString('[b]', $error->getMessage());
+        self::assertStringContainsString(str_replace("\0", ' ', $invalid::class), $error->getMessage());
+        self::assertStringContainsString('Pipe events require STREAM or DGRAM.', $error->getMessage());
         $this->throws(LogicException::class, fn() => $registry->attachToServer($server));
         $this->throws(LogicException::class, fn() => $registry->addProcess($this->idle($this->config('c'))));
     }

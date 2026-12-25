@@ -55,7 +55,7 @@ class ProcessSupervisor
         $this->registry->closeRegistration();
         $this->ownerPid = getmypid();
         foreach ($definitions as $processId => $definition) {
-            $this->startProcess((string) $processId);
+            $this->launch((string) $processId, $definition);
         }
     }
 
@@ -108,7 +108,7 @@ class ProcessSupervisor
     public function run(): void
     {
         $this->start();
-        while ($this->hasChildren()) {
+        while ($this->children) {
             if (!$this->wait()) {
                 throw new RuntimeException('Blocking wait returned no result with children still pending.');
             }
@@ -122,14 +122,7 @@ class ProcessSupervisor
         if ($this->closing || $this->deciding === $processId || isset($this->children[$processId])) {
             throw new LogicException("Cannot start [$processId] during shutdown, execution or exit handling.");
         }
-        $this->checkEnvironment();
-        $pid = $process->getSwooleProcess()->start();
-        if (!is_int($pid) || $pid <= 0) {
-            throw new RuntimeException("Process::start() failed for [$processId] [" . $process::class . '].');
-        }
-        $this->children[$processId] = ['pid' => $pid, 'intent' => null];
-        $this->keys[$pid] = $processId;
-        return $pid;
+        return $this->launch($processId, $process);
     }
 
     public function stop(string $processId): bool
@@ -162,6 +155,19 @@ class ProcessSupervisor
         if ($failure !== null) {
             throw $failure;
         }
+    }
+
+    private function launch(string $processId, AbstractProcess $process): int
+    {
+        $handle = $process->getSwooleProcess();
+        $this->checkEnvironment();
+        $pid = $handle->start();
+        if (!is_int($pid) || $pid <= 0) {
+            throw new RuntimeException("Process::start() failed for [$processId] [" . $process::class . '].');
+        }
+        $this->children[$processId] = ['pid' => $pid, 'intent' => null];
+        $this->keys[$pid] = $processId;
+        return $pid;
     }
 
     private function request(string $id, string $intent): bool

@@ -72,6 +72,32 @@ final class LifecycleTest extends ProcessTestCase
         }
     }
 
+    public function testShutdownStillNotifiesAfterHeartbeatTimerWasCleared(): void
+    {
+        $stops = new Atomic();
+        $process = new class($this->config('cleared')->setArg($stops)) extends AbstractProcess {
+            protected function run(mixed $arg): void
+            {
+                Timer::clearAll();
+            }
+
+            protected function onShutDown(): void
+            {
+                $this->getConfig()->getArg()->add();
+            }
+        };
+        $registry = (new ProcessRegistry())->addProcess($process);
+        $supervisor = new ProcessSupervisor($registry);
+        $supervisor->start();
+        try {
+            $this->eventually(fn() => $supervisor->wait(false));
+            self::assertSame(1, $stops->get());
+            self::assertNotNull($registry->getProcessInfo('cleared')['shutdownAt']);
+        } finally {
+            $this->finish($supervisor);
+        }
+    }
+
     public function testNestedForkDoesNotRunOuterShutdownHook(): void
     {
         $reaped = new Atomic();
@@ -197,6 +223,46 @@ final class LifecycleTest extends ProcessTestCase
                 $this->finish($s);
             }
         }
+    }
+
+    public function testBusinessCanThrowTheSameExceptionInTwoIndependentCallbacks(): void
+    {
+        $calls = new Atomic();
+        $config = $this->config('pipe')->setArg($calls)->setPipeType(PipeType::DGRAM)
+            ->setEnablePipeEvent(true)->setEnableCoroutine(false);
+        $process = new class($config) extends AbstractProcess {
+            private ProcessException $failure;
+
+            protected function run(mixed $arg): void
+            {
+                $this->failure = new ProcessException($this, new RuntimeException('business'));
+                throw $this->failure;
+            }
+
+            protected function onPipeReadable(Process $process): void
+            {
+                $process->read();
+                Event::del($process);
+                throw $this->failure;
+            }
+
+            protected function onException(Throwable $throwable): void
+            {
+                if ($throwable === $this->failure) {
+                    $this->getConfig()->getArg()->add();
+                }
+            }
+        };
+        $handle = $process->getSwooleProcess();
+        $pid = $handle->start();
+        try {
+            $this->eventually(fn() => $calls->get() === 1);
+            self::assertSame(4, $handle->write('ping'));
+        } finally {
+            $exit = $this->reap($pid);
+        }
+        self::assertSame(0, $exit['code']);
+        self::assertSame(2, $calls->get());
     }
 
     public function testLostHeartbeatDoesNotSuppressOrStopBusiness(): void

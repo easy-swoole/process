@@ -19,8 +19,7 @@ final class ProcessReporter
     public function __construct(
         private readonly ProcessTable $table,
         private readonly string $processId,
-        private readonly int $generation,
-        private readonly int $pid
+        private readonly int $generation
     ) {
     }
 
@@ -31,7 +30,7 @@ final class ProcessReporter
 
     public function heartBeat(): bool
     {
-        if ($this->closed || getmypid() !== $this->pid) {
+        if ($this->closed) {
             return false;
         }
         $now = hrtime(true);
@@ -46,7 +45,7 @@ final class ProcessReporter
         }
         $this->lastTick = $now;
 
-        return $this->table->heartBeat($this->processId, $this->generation, $this->pid, [
+        return $this->table->heartBeat($this->processId, $this->generation, [
             'lastHeartbeatAt' => $timestamp,
             'lastHeartbeatDelayMs' => $delay,
             'maxHeartbeatDelayMs' => $this->maxDelay,
@@ -58,10 +57,10 @@ final class ProcessReporter
 
     public function shutdown(): void
     {
-        if ($this->closed || getmypid() !== $this->pid) {
+        if ($this->closed) {
             return;
         }
         $this->closed = true;
-        $this->table->shutdown($this->processId, $this->generation, $this->pid, (int) (microtime(true) * 1000));
+        $this->table->shutdown($this->processId, $this->generation, (int) (microtime(true) * 1000));
     }
 }

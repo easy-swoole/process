@@ -9,12 +9,13 @@ use InvalidArgumentException;
 /** @internal */
 final class Validation
 {
+    public const ID_BYTES = 63;
     public const NAME_BYTES = 256;
     public const GROUP_BYTES = 128;
 
     public static function id(string $id): void
     {
-        if (strlen($id) > 63 || str_contains($id, "\0") || self::blank($id)) {
+        if (strlen($id) > self::ID_BYTES || str_contains($id, "\0") || self::blank($id)) {
             throw new InvalidArgumentException('processId must be non-blank, NUL-free and at most 63 bytes.');
         }
     }

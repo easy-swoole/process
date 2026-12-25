@@ -116,6 +116,6 @@ class ProcessRegistry
             'custom' => $custom,
         ]);
         $this->registered[$id] = $pid;
-        return new ProcessReporter($this->table, $id, $generation, $pid);
+        return new ProcessReporter($this->table, $id, $generation);
     }
 }

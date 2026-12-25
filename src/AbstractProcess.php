@@ -37,11 +37,15 @@ abstract class AbstractProcess
             $type = $this->config->getPipeType();
             $redirect = $this->config->isRedirectStdinStdout();
             $listen = $this->config->isEnablePipeEvent();
-            if ($redirect && ($type !== PipeType::STREAM || $listen)) {
-                throw new InvalidArgumentException('Redirection requires STREAM without Pipe events.');
-            }
-            if ($listen && $type === PipeType::NONE) {
-                throw new InvalidArgumentException('Pipe events require STREAM or DGRAM.');
+            $error = match (true) {
+                $redirect && ($type !== PipeType::STREAM || $listen) => 'Redirection requires STREAM without Pipe events.',
+                $listen && $type === PipeType::NONE => 'Pipe events require STREAM or DGRAM.',
+                default => null,
+            };
+            if ($error !== null) {
+                $id = $this->config->getProcessId();
+                $class = str_replace("\0", ' ', $this::class);
+                throw new InvalidArgumentException("Process [$id] [$class] $error");
             }
             $this->process = new Process(
                 $this->enter(...),
@@ -164,7 +168,7 @@ abstract class AbstractProcess
         $this->cleaned = true;
         try {
             try {
-                if ($this->heartbeatTimer !== null && Timer::exists($this->heartbeatTimer)) {
+                if ($this->heartbeatTimer !== null) {
                     Timer::clear($this->heartbeatTimer);
                 }
             } finally {
@@ -175,16 +179,21 @@ abstract class AbstractProcess
         } catch (Throwable $error) {
             $this->dispatchException($error);
         } finally {
+            $this->notifyShutdown();
+        }
+    }
+
+    private function notifyShutdown(): void
+    {
+        try {
+            $this->reporter?->shutdown();
+        } catch (Throwable $error) {
+            $this->dispatchException($error);
+        } finally {
             try {
-                $this->reporter?->shutdown();
+                $this->onShutDown();
             } catch (Throwable $error) {
                 $this->dispatchException($error);
-            } finally {
-                try {
-                    $this->onShutDown();
-                } catch (Throwable $error) {
-                    $this->dispatchException($error);
-                }
             }
         }
     }

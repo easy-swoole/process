@@ -79,6 +79,27 @@ final class SupervisorTest extends ProcessTestCase
         $this->throws(LogicException::class, fn() => $registry->addProcess($this->idle($this->config('b'))));
     }
 
+    public function testBatchStartIdentifiesTheInvalidPipeAndKeepsEarlierChildren(): void
+    {
+        $registry = new ProcessRegistry();
+        $invalid = $this->idle($this->config('orders/1')->setRedirectStdinStdout(true));
+        $registry->addProcess($this->idle($this->config('orders/0')))
+            ->addProcess($invalid)
+            ->addProcess($this->idle($this->config('orders/2')));
+        $supervisor = new ProcessSupervisor($registry);
+        try {
+            $error = $this->throws(InvalidArgumentException::class, $supervisor->start(...));
+            self::assertStringContainsString('[orders/1]', $error->getMessage());
+            self::assertStringContainsString(str_replace("\0", ' ', $invalid::class), $error->getMessage());
+            self::assertStringContainsString('Redirection requires STREAM without Pipe events.', $error->getMessage());
+            self::assertTrue($supervisor->hasChildren());
+            self::assertFalse($supervisor->stop('orders/1'));
+            self::assertFalse($supervisor->stop('orders/2'));
+        } finally {
+            $this->finish($supervisor);
+        }
+    }
+
     #[TestWith([PipeType::NONE])]
     #[TestWith([PipeType::STREAM])]
     #[TestWith([PipeType::DGRAM])]

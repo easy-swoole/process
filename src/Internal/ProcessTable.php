@@ -21,17 +21,15 @@ final class ProcessTable
     public function __construct(int $capacity)
     {
         $this->table = new Table($capacity);
-        foreach (['processName' => Validation::NAME_BYTES, 'processGroup' => Validation::GROUP_BYTES] as $key => $size) {
-            if (!$this->table->column($key, Table::TYPE_STRING, $size)) {
-                throw new RuntimeException("Failed to define process column [$key].");
-            }
-        }
         $columns = [
+            'processName' => [Table::TYPE_STRING, Validation::NAME_BYTES],
+            'processGroup' => [Table::TYPE_STRING, Validation::GROUP_BYTES],
+        ] + array_fill_keys([
             'source', 'generation', 'pid', 'parentPid', 'registeredAt',
             'heartbeatGeneration', 'shutdownGeneration', 'shutdownAt', ...self::SAMPLE,
-        ];
-        foreach ($columns as $key) {
-            if (!$this->table->column($key, Table::TYPE_INT, 8)) {
+        ], [Table::TYPE_INT, 8]);
+        foreach ($columns as $key => [$type, $size]) {
+            if (!$this->table->column($key, $type, $size)) {
                 throw new RuntimeException("Failed to define process column [$key].");
             }
         }
@@ -71,9 +69,9 @@ final class ProcessTable
         return $generation;
     }
 
-    public function heartBeat(string $processId, int $generation, int $pid, array $sample): bool
+    public function heartBeat(string $processId, int $generation, array $sample): bool
     {
-        if (!$this->matches($processId, $generation, $pid)) {
+        if (!$this->matches($processId, $generation)) {
             return false;
         }
 
@@ -86,9 +84,9 @@ final class ProcessTable
         return true;
     }
 
-    public function shutdown(string $processId, int $generation, int $pid, int $atMs): void
+    public function shutdown(string $processId, int $generation, int $atMs): void
     {
-        if ($this->matches($processId, $generation, $pid)) {
+        if ($this->matches($processId, $generation)) {
             $this->write($processId, ['shutdownGeneration' => $generation, 'shutdownAt' => $atMs]);
         }
     }
@@ -100,7 +98,10 @@ final class ProcessTable
 
     public function get(string $processId): ?array
     {
-        Validation::id($processId);
+        // 超长 Key 可能命中同一哈希桶内的 63 字节前缀，不能把该行当作查询结果。
+        if (strlen($processId) > Validation::ID_BYTES) {
+            return null;
+        }
         $row = $this->read($processId);
         return $row === null ? null : $this->export($processId, $row);
     }
@@ -117,13 +118,9 @@ final class ProcessTable
 
     private function read(string $id): ?array
     {
-        // Rows are never deleted. An existing key must yield a complete row.
-        if (!$this->exists($id)) {
-            return null;
-        }
         $row = $this->table->get($id);
         if ($row === false) {
-            throw new RuntimeException("Failed to read process [$id].");
+            return null;
         }
         $this->checkIdentity($id, $row);
         return $row;
@@ -138,14 +135,19 @@ final class ProcessTable
         }
     }
 
-    private function matches(string $id, int $generation, int $pid): bool
+    private function matches(string $id, int $generation): bool
     {
         $row = $this->table->get($id);
         if ($row === false) {
             throw new RuntimeException("Missing registration for [$id].");
         }
+        // fork 会继承 Reporter，只有当前代的实际登记进程可以写入。
+        if ($row['generation'] === $generation && $row['pid'] === getmypid()) {
+            return true;
+        }
+        // 失配时区分正常换代与残缺记录，正常心跳不重复校验名称和分组。
         $this->checkIdentity($id, $row);
-        return $row['generation'] === $generation && $row['pid'] === $pid;
+        return false;
     }
 
     private function write(string $id, array $fields): void
