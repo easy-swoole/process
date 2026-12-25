@@ -34,23 +34,13 @@ abstract class AbstractProcess
     public function getSwooleProcess(): Process
     {
         if ($this->process === null) {
-            $type = $this->config->getPipeType();
-            $redirect = $this->config->isRedirectStdinStdout();
-            $listen = $this->config->isEnablePipeEvent();
-            $error = match (true) {
-                $redirect && ($type !== PipeType::STREAM || $listen) => 'Redirection requires STREAM without Pipe events.',
-                $listen && $type === PipeType::NONE => 'Pipe events require STREAM or DGRAM.',
-                default => null,
-            };
-            if ($error !== null) {
-                $id = $this->config->getProcessId();
-                $class = str_replace("\0", ' ', $this::class);
-                throw new InvalidArgumentException("Process [$id] [$class] $error");
+            if ($this->registry === null) {
+                $this->validatePipeConfig();
             }
             $this->process = new Process(
                 $this->enter(...),
-                $redirect,
-                $type->value,
+                $this->config->isRedirectStdinStdout(),
+                $this->config->getPipeType()->value,
                 $this->config->isEnableCoroutine()
             );
         }
@@ -62,6 +52,9 @@ abstract class AbstractProcess
     {
         if ($this->registry !== null) {
             throw new LogicException('Process [' . $this->config->getProcessId() . '] is already bound.');
+        }
+        if ($this->process === null) {
+            $this->validatePipeConfig();
         }
         $this->registry = $registry;
     }
@@ -79,6 +72,24 @@ abstract class AbstractProcess
     protected function onException(Throwable $throwable): void
     {
         throw $throwable;
+    }
+
+    // 注册和首次取句柄可以交换顺序。先执行的一方校验配置，此后调用方不得再修改。
+    private function validatePipeConfig(): void
+    {
+        $type = $this->config->getPipeType();
+        $redirect = $this->config->isRedirectStdinStdout();
+        $listen = $this->config->isEnablePipeEvent();
+        $error = match (true) {
+            $redirect && ($type !== PipeType::STREAM || $listen) => 'Redirection requires STREAM without Pipe events.',
+            $listen && $type === PipeType::NONE => 'Pipe events require STREAM or DGRAM.',
+            default => null,
+        };
+        if ($error !== null) {
+            $id = $this->config->getProcessId();
+            $class = str_replace("\0", ' ', $this::class);
+            throw new InvalidArgumentException("Process [$id] [$class] $error");
+        }
     }
 
     private function enter(Process $process): void

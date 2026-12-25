@@ -14,6 +14,7 @@ use EasySwoole\Process\Socket\TcpProcessConfig;
 use EasySwoole\Process\Socket\UnixProcessConfig;
 use InvalidArgumentException;
 use LogicException;
+use PHPUnit\Framework\Attributes\TestWith;
 use ReflectionProperty;
 use RuntimeException;
 use Swoole\Process;
@@ -68,16 +69,16 @@ final class RegistryTest extends ProcessTestCase
     {
         $config = $this->config('pipe');
         $this->throws(TypeError::class, fn() => $config->setPipeType(1));
+        $config->setEnablePipeEvent(true)->setPipeType(PipeType::DGRAM);
         $process = $this->idle($config);
         (new ProcessRegistry())->addProcess($process);
-        $config->setEnablePipeEvent(true)->setPipeType(PipeType::DGRAM);
         self::assertInstanceOf(Process::class, $process->getSwooleProcess());
 
         $redirect = (new ProcessConfig())->setRedirectStdinStdout(true)->setPipeType(PipeType::STREAM);
         self::assertInstanceOf(Process::class, $this->idle($redirect)->getSwooleProcess());
     }
 
-    public function testInvalidPipeCombinationFailsOnlyAtHandleCreation(): void
+    public function testStandaloneProcessRejectsInvalidPipeBeforeCreatingHandle(): void
     {
         $config = (new ProcessConfig())->setEnablePipeEvent(true);
         $process = $this->idle($config);
@@ -101,10 +102,10 @@ final class RegistryTest extends ProcessTestCase
         $registry = new ProcessRegistry();
         $config = new ProcessConfig('0');
         $a = $this->idle($config);
-        $handle = $a->getSwooleProcess();
         $config->setProcessName('0')->setProcessGroup('  ');
         $this->throws(InvalidArgumentException::class, fn() => $registry->addProcess($a));
         $config->setProcessGroup('0');
+        $handle = $a->getSwooleProcess();
         $b = $this->idle($this->config('b'));
         self::assertSame($a::class, $b::class);
         $registry->addProcess($a)->addProcess($b);
@@ -325,20 +326,35 @@ final class RegistryTest extends ProcessTestCase
         self::assertTrue($registry->registerCurrent('w', 'w', 'g')->heartBeat());
     }
 
-    public function testPipeFailureDuringAttachmentLeavesRegistrationClosed(): void
+    #[TestWith([PipeType::NONE, false, true])]
+    #[TestWith([PipeType::NONE, true, false])]
+    #[TestWith([PipeType::DGRAM, true, false])]
+    #[TestWith([PipeType::STREAM, true, true])]
+    public function testInvalidPipeFailsBeforeBindingAndCanBeCorrected(PipeType $type, bool $redirect, bool $listen): void
     {
         $registry = new ProcessRegistry();
-        $registry->addProcess($this->idle($this->config('a')));
-        $invalid = $this->idle($this->config('b')->setEnablePipeEvent(true));
-        $registry->addProcess($invalid);
-        $server = $this->createMock(Server::class);
-        $server->expects(self::once())->method('addProcess')->willReturn(0);
-        $error = $this->throws(InvalidArgumentException::class, fn() => $registry->attachToServer($server));
-        self::assertStringContainsString('[b]', $error->getMessage());
-        self::assertStringContainsString(str_replace("\0", ' ', $invalid::class), $error->getMessage());
-        self::assertStringContainsString('Pipe events require STREAM or DGRAM.', $error->getMessage());
-        $this->throws(LogicException::class, fn() => $registry->attachToServer($server));
-        $this->throws(LogicException::class, fn() => $registry->addProcess($this->idle($this->config('c'))));
+        $first = $this->idle($this->config('orders/0'));
+        $registry->addProcess($first);
+        $config = $this->config('orders/1')->setPipeType($type)
+            ->setRedirectStdinStdout($redirect)->setEnablePipeEvent($listen);
+        $process = $this->idle($config);
+
+        $error = $this->throws(InvalidArgumentException::class, fn() => $registry->addProcess($process));
+        self::assertStringContainsString('[orders/1]', $error->getMessage());
+        self::assertStringContainsString(str_replace("\0", ' ', $process::class), $error->getMessage());
+        self::assertStringContainsString(
+            $redirect ? 'Redirection requires STREAM without Pipe events.' : 'Pipe events require STREAM or DGRAM.',
+            $error->getMessage()
+        );
+        self::assertSame(['orders/0' => $first], $registry->getProcessList());
+        self::assertSame($type, $config->getPipeType());
+        self::assertSame($redirect, $config->isRedirectStdinStdout());
+        self::assertSame($listen, $config->isEnablePipeEvent());
+
+        $config->setPipeType(PipeType::STREAM)->setEnablePipeEvent(false);
+        $registry->addProcess($process);
+        self::assertSame($process, $registry->getProcess('orders/1'));
+        self::assertInstanceOf(Process::class, $process->getSwooleProcess());
     }
 
     public function testFirstAttachExceptionClosesRegistration(): void

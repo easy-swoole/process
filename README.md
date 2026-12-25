@@ -302,7 +302,9 @@ php clocks.php
 | `setEnableCoroutine(true)` | 控制协程环境 | 默认开启。TCP 和 Unix Socket 服务必须开启 |
 | `setPipeType(...)` | 进程间通信 | 默认关闭，见 [Pipe 用法](#more) |
 
-名称和分组都不能只包含空白字符。请先配好再注册，首次获取原生进程句柄后不要再修改 Pipe 或协程选项。挂载到 Server 或启动监管器后，注册器不再接受新的自定义进程。
+**先配好，再注册或取句柄。** 一旦 `addProcess()` 或 `getSwooleProcess()` 成功，就不要再修改任何配置，包括名称、分组、启动参数和 Socket 选项。组件不会冻结配置，也不保证修改后的行为。
+
+注册时，名称和分组不能只包含空白字符。挂载到 Server 或启动监管器后，注册器不再接受新的自定义进程。
 
 父子进程各有一份普通 PHP 变量。子进程修改 `$arg` 里的普通数组，父进程看不到变化。要共享计数器，可以用 [Swoole Atomic](#server)。
 
@@ -741,7 +743,7 @@ curl http://127.0.0.1:9502/
 
 ### 通过 Pipe 给子进程发消息
 
-Pipe 是进程间传递消息的管道，默认关闭。要在收到消息时触发回调，请在创建原生进程句柄前配置管道类型并开启监听。
+Pipe 是进程间传递消息的管道，默认关闭。要在收到消息时触发回调，请在注册或首次获取原生进程句柄前选好管道类型并开启监听。
 
 ```php
 $config->setPipeType(\EasySwoole\Process\PipeType::DGRAM)
@@ -751,7 +753,7 @@ $config->setPipeType(\EasySwoole\Process\PipeType::DGRAM)
 1. **发送端**通过已有的进程句柄调用 `write()` 发送消息。
 2. **接收端**在子类中实现 `protected function onPipeReadable(\Swoole\Process $process): void`，调用 `$process->read()` 读取消息。一直不读可能反复触发可读事件。
 
-`DGRAM` 适合按条发送短消息。`STREAM` 是连续字节流，需要自己划分消息边界。开启 `setRedirectStdinStdout(true)` 时须选择 `STREAM` 并关闭可读监听。组合错误时，异常会指出 Key、进程类名和原因。
+`DGRAM` 适合按条发送短消息。`STREAM` 是连续字节流，需要自己划分消息边界。开启 `setRedirectStdinStdout(true)` 时须选择 `STREAM` 并关闭可读监听。组合错误会在 `addProcess()` 时报告。如果先调用 `getSwooleProcess()`，则在取句柄时报告。异常会指出 Key、进程类名和原因。
 
 参见 [Worker 向自定义进程发送消息](design.md#example-h)。
 

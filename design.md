@@ -62,21 +62,15 @@
 | `processName`、`processGroup` | `''` | 名称最多 256 字节，分组最多 128 字节。注册时均必填，拒绝空串和全空白。名称与分组允许重复 |
 | `arg` | `null` | 原样传给 `run($arg)`，可携带 fork 前创建的共享对象 |
 | `enableCoroutine` | `true` | 普通进程可关闭。Unix/TCP 服务配置禁止关闭 |
-| `redirectStdinStdout` | `false` | 创建句柄时若开启重定向，则须选择 STREAM 并关闭可读监听。开关重定向不修改 Pipe 类型 |
+| `redirectStdinStdout` | `false` | 开启重定向须选择 STREAM 并关闭可读监听。开关重定向不修改 Pipe 类型 |
 | `pipeType` | `PipeType::NONE` | 默认不创建 Pipe。可显式选择 `PipeType::STREAM` 或 `PipeType::DGRAM` |
 | `enablePipeEvent` | `false` | 控制基类是否监听可读事件并分发给 `onPipeReadable()`。不创建管道，也不代业务读取 |
 
-**配置使用约定。** `processId` 在构造时确定，通过 `getProcessId()` 读取。Socket 子类的 `socketFile`、`host` 和 `port` 同样只有 Getter。构造进程和注册定义都不复制配置或创建原生句柄。各类选项的设置时机如下。
+**配置使用约定。** `processId` 在构造时确定，通过 `getProcessId()` 读取。Socket 子类的 `socketFile`、`host` 和 `port` 同样只有 Getter。所有配置都须在注册定义或首次取得原生句柄前设置完毕，以先发生者为准。这一约定同样适用于名称、分组、业务参数、Pipe、协程和 Socket 选项。任一操作成功后再修改配置属于错误用法。组件不复制、不冻结配置，也不追踪后续写入。调用方负责越界修改、绕过 Setter 或重写 Getter 的后果。
 
-| 配置项 | 调用方应在何时完成配置 |
-| --- | --- |
-| 名称和分组 | 调用 `addProcess()` 前。可以先取得原生句柄再填写名称和分组 |
-| Pipe 类型、标准流重定向、可读监听、协程开关 | 首次创建原生句柄前。若尚未取得句柄，可在注册定义后继续设置 |
-| `arg` 和其他可调 Socket 参数 | Server 挂载或独立启动前 |
+**获取句柄与注册定义可以交换顺序。** `addProcess()` 检查注册是否开放、名称与分组、Key 和对象归属，通过 `bindRegistry()` 关联实例，不创建或重建原生句柄。`getSwooleProcess()` 延迟创建并缓存同一原生对象，独立监管回收后再次启动也复用它。子进程进入原生回调时再读取绑定的 Registry，避免提前取得句柄时固定了空引用。
 
-配置对象不冻结。关闭定义注册只限制 Registry 接受新定义和重复交付，不追踪对配置对象的写入。[Pipe 组合](#pipe-setters)只在首次创建句柄时检查。TCP 和 Unix 配置在 Setter 中拒绝关闭协程。调用方负责监听参数的合理性，以及越界修改、绕过 Setter 或重写 Getter 破坏约束造成的后果。
-
-**获取句柄与注册定义可以交换顺序。** `getSwooleProcess()` 延迟创建并缓存同一原生对象，独立监管回收后再次启动也复用它。`addProcess()` 检查注册是否开放、名称与分组、Key 和对象归属，通过 `bindRegistry()` 关联实例。子进程进入原生回调时再读取绑定的 Registry，避免提前取得句柄时固定了空引用。绑定不重建句柄。
+[Pipe 组合](#pipe-setters)由先执行的一方校验。TCP 和 Unix 配置在 Setter 中拒绝关闭协程，监听参数的合理性由调用方负责。
 
 脱离 Registry 直接启动时没有注册步骤，不执行注册时的名称和分组必填检查，也不创建 Reporter 或心跳。信号处理和业务钩子仍然生效。已绑定的定义由 Server 或 `ProcessSupervisor` 统一启动。调用方不得绕过选定的运行方另行启动、重复挂载，或在已挂载、已启动后再绑定定义。
 
@@ -120,7 +114,7 @@
 | 一次性任务仍需登记 | NONE | 固定 100 ms | 业务完成任务后自行安排退出，仅返回不会退出进程 |
 | 脱离 Registry 单独启动 | 按需 | 无自动心跳 | 由业务事件及原生事件循环决定何时退出 |
 
-- **显式配置。** Swoole 原生重定向使用 STREAM。基类在创建原生句柄时拒绝冲突组合，不改写配置。详见 [Pipe 组合规则](#pipe-setters)和 [Swoole 6.2.4 进程构造](https://github.com/swoole/swoole-src/blob/v6.2.4/ext-src/swoole_process.cc#L309-L349)。
+- **显式配置。** Swoole 原生重定向使用 STREAM。基类在注册或首次取句柄时拒绝冲突组合，不改写配置。详见 [Pipe 组合规则](#pipe-setters)和 [Swoole 6.2.4 进程构造](https://github.com/swoole/swoole-src/blob/v6.2.4/ext-src/swoole_process.cc#L309-L349)。
 - **监听归属。** 开启 `enablePipeEvent` 后，业务可以调用 `Swoole\Event::del($process)` 提前撤销监听。基类在停机时只检查该 Pipe 是否仍有可读监听，不识别回调归属。业务用 `Event::set()` 替换回调或撤销后重新注册时，新监听也可能被基类移除，后果由业务承担。
 - **回调约定。** 有可读事件就调用 `onPipeReadable($process)`，返回类型为 `void`。基类不读取数据、不判断对端是否发送或关闭，也不根据回调结果撤销监听。业务处理实际读取结果、STREAM 分帧与部分写入、DGRAM 报文、EOF 和异常。基类不检查是否重写回调。开启监听却未消费数据引起的空转由业务负责。
 - **独立运行。** Supervisor 回收后再次启动同一原生句柄，沿用已有 Pipe。组件不排空、重放或隔离上一代的数据，不修复业务关闭的句柄。消息归属、其他资源及协议状态交由业务处理。参见 Swoole 6.2.4 的 [Pipe 创建](https://github.com/swoole/swoole-src/blob/v6.2.4/ext-src/swoole_process.cc#L329-L347)和 [原生启动](https://github.com/swoole/swoole-src/blob/v6.2.4/ext-src/swoole_process.cc#L704-L726)。
@@ -228,7 +222,7 @@ src/
 | 主框架、Task 等组件 | `ProcessRegistry` | 主框架在 fork 前创建，同一实例通过 `attach($registry)` 传给各组件。独立应用可直接构造 |
 | `ProcessRegistry` | `AbstractProcess`、`Internal\ProcessTable`，挂载时需要 `Swoole\Server` | fork 前创建 ProcessTable。绑定自定义进程，校验登记来源，成功登记后创建 Reporter |
 | `ProcessSupervisor` | `ProcessRegistry`、`AbstractProcess`、`Swoole\Process` | 专用父进程注入 Registry。复用原生句柄启动，以本地 PID 关系发送信号、回收和分发退出事件 |
-| `AbstractProcess` | `ProcessConfig`、`PipeType`、`Swoole\Process`、`Event`、`Timer`、可选的 Registry 和 Reporter | 创建句柄前校验 Pipe 组合。绑定 Registry 后在子进程入口取得 Reporter |
+| `AbstractProcess` | `ProcessConfig`、`PipeType`、`Swoole\Process`、`Event`、`Timer`、可选的 Registry 和 Reporter | 注册或首次取句柄时校验 Pipe 组合，以先发生者为准。绑定 Registry 后在子进程入口取得 Reporter |
 | 自定义子进程异常处理 | `Exception\ProcessException`、`AbstractProcess`、`Throwable` | 仅在 `onException()` 外层按需包装，从配置读取身份，构造时取得当前 PID |
 | `ProcessReporter` | `Internal\ProcessTable`、时间和内存采样能力 | Registry 创建 Reporter 时传入表和本代身份。后续上报直接调用 ProcessTable |
 | `Internal\ProcessTable` | `Swoole\Table`、`getmypid()` | 封装单张共享表，统一登记换代、分组写入、校验和查询 |
@@ -276,17 +270,20 @@ ProcessConfig
 
 #### Pipe 与标准流重定向的组合规则
 
-`setPipeType()` 只接收 `EasySwoole\Process\PipeType`，传入裸整数等其他类型时 PHP 抛出 `TypeError`。三个 Setter 各自赋值，调用顺序不限。`AbstractProcess::getSwooleProcess()` 在首次构造 `Swoole\Process` 前检查下表的最终组合，通过后将枚举的整数值传给原生构造函数。后续直接返回缓存的句柄。
+`setPipeType()` 只接收 `EasySwoole\Process\PipeType`，传入裸整数等其他类型时 PHP 抛出 `TypeError`。三个 Setter 各自赋值，调用顺序不限。`AbstractProcess` 的两个入口共用私有方法 `validatePipeConfig()`，根据已有的绑定和句柄判断是否需要校验，不增加状态标记。
 
-| 创建句柄时的 Pipe 类型 | 可选标准流重定向 | 可选可读监听 |
+- 先调用 `addProcess()` 时，`bindRegistry()` 在保存 Registry 引用前校验。之后挂载 Server 或启动 Supervisor 时不再检查 Pipe 组合。
+- 先调用 `getSwooleProcess()` 时，基类在创建原生句柄前校验，构造时传入枚举的整数值。后续注册复用句柄，跳过 Pipe 校验，仍检查名称、分组、Key 和对象归属。
+
+| Pipe 类型 | 可选标准流重定向 | 可选可读监听 |
 | --- | --- | --- |
 | `PipeType::NONE` | 否 | 否 |
 | `PipeType::STREAM` | 是，须关闭可读监听 | 是，须关闭重定向 |
 | `PipeType::DGRAM` | 否 | 是 |
 
-组合冲突时抛出 `InvalidArgumentException`，消息包含配置中的 `processId`、进程具体类名和冲突原因。例如注册同类的三个消费者后，第二个启用了可读监听却没有选择 Pipe 类型，异常消息为 `Process [orders/1] [App\OrderConsumer] Pipe events require STREAM or DGRAM.`
+组合冲突时抛出 `InvalidArgumentException`，消息包含配置中的 `processId`、进程具体类名和冲突原因。例如依次注册同类的三个消费者，第二个启用了可读监听却没有选择 Pipe 类型，第二次 `addProcess()` 就会抛出异常，消息为 `Process [orders/1] [App\OrderConsumer] Pipe events require STREAM or DGRAM.`
 
-失败时不创建句柄、不调整配置。单独取句柄失败时，可在挂载或启动前修正配置并重试。批量挂载或启动遇到冲突时立即中断，已提交或启动的进程不回滚，注册保持关闭。见[显式配置示例](#example-h)。
+Pipe 校验失败不创建句柄、不调整配置、不绑定对象，也不占用 Key。注册器仍然开放，已注册的定义不受影响。调用方可以修正配置后用同一对象重试。见[显式配置示例](#example-h)。
 
 <a id="abstract-process"></a>
 
@@ -305,6 +302,7 @@ abstract AbstractProcess
   protected onShutDown(): void
   protected onException(Throwable $throwable): void
 
+  private validatePipeConfig(): void
   @internal final public bindRegistry(ProcessRegistry $registry): void
   @internal final protected dispatchException(Throwable $throwable): void
 ```
@@ -927,7 +925,7 @@ $stdio = (new ProcessConfig(processId: 'filter/0'))
     ->setPipeType(PipeType::STREAM);
 ```
 
-这两个 Setter 的顺序可以交换。在创建句柄前若要切换为事件读取，可调用 `$stdio->setRedirectStdinStdout(false)->setEnablePipeEvent(true)`。已显式选择的 STREAM 保持不变。
+这两个 Setter 的顺序可以交换。在注册和首次获取句柄之前，若要切换为事件读取，可调用 `$stdio->setRedirectStdinStdout(false)->setEnablePipeEvent(true)`。已显式选择的 STREAM 保持不变。
 
 <a id="example-i"></a>
 
@@ -1185,7 +1183,7 @@ Reporter 保存只有连续采样才能得到的延迟信息。调用方依据�
 | 阶段 | 调用位置 | 身份与约束 |
 | --- | --- | --- |
 | 创建配置 | `new ProcessConfig()` 或 `new ProcessConfig(processId: 'orders/0')` | 自动生成或显式指定一次，立即可读。尚未占用注册器中的位置 |
-| 注册定义 | fork 前，`$registry->addProcess()` | 检查注册开放、名称和分组必填、Key 唯一和对象归属，成功后绑定定义 |
+| 注册定义 | fork 前，`$registry->addProcess()` | 检查注册开放、名称和分组必填、Key 唯一和对象归属。尚未取得句柄时还须校验 Pipe 组合，通过后绑定定义 |
 | 自定义进程登记 | 子进程入口调用包内 `registerProcess($this)` | 直接从已绑定对象的配置取得 Key、名称和分组 |
 | 原生进程登记 | 宿主调用 `registerCurrent()` | 提交稳定 Key、名称和分组，无需构造配置，不得使用自定义进程的 Key |
 | 重启或平滑重载 | `ProcessSupervisor` 或 Swoole Server | 沿用原定义与 Key，新进程自行登记并接管该行。上一代退出不释放定义绑定 |
@@ -1421,7 +1419,7 @@ Registry 通过唯一的私有标记 `$registrationClosed` 记录是否还能添
 | 登记标记 | 同 PID、同 Key 因名称超长登记失败，修正后可成功。只有共享表登记成功才占用本地资格。首拍出错、关闭或释放 Reporter 后均不能重复登记 |
 | 同类多次注册 | 三份同类同名配置产生独立句柄与记录。重启其中一个，只有该 Key 的代次增长。同名和同组不改变归属 |
 | Config 唯一绑定 | 构造后、注册前即可读取 ID，修改名称和业务参数不影响 ID。复用或克隆配置、显式 ID 相同、不同组件向同一 Registry 提交相同 Key 均应拒绝。同一对象不可由两个 Registry 接管。冲突后新建不同 ID 的配置可以重试。连续重启不重复占用 Key |
-| Pipe 组合 | `PipeType` 的 NONE、STREAM、DGRAM 分别映射为 0、1、2，裸整数触发 `TypeError`。可先开启重定向或监听再选类型。创建句柄时拒绝无效组合，不改写配置。批量挂载或启动时，异常指出具体 Key、类名和原因。单独取句柄失败后可修正重试，成功后复用句柄 |
+| Pipe 组合 | `PipeType` 的 NONE、STREAM、DGRAM 分别映射为 0、1、2，裸整数触发 `TypeError`。可先开启重定向或监听再选类型。注册或首次取句柄时拒绝无效组合，异常指出具体 Key、类名和原因。失败不改写配置、不绑定对象、不占用 Key，可修正后重试。成功后沿用原配置和句柄 |
 | Pipe 事件 | 验证默认关闭、DGRAM 和 STREAM 的自行读写及事件分发。关闭重定向后可直接在保留的 STREAM 上开启监听。回调自行读取，业务提前撤销后基类关闭时不重复撤销 |
 | 强制心跳 | 协程及非协程模式各运行一个无 Pipe 的空入口。首拍先于 Timer 和业务，按固定 100 ms 调度，空闲时 PID 和代次不变。TCP、Unix 使用相同周期 |
 | 首拍失配 | 模拟首拍返回 `false`，确认不创建心跳 Timer，仍安装其他回调并进入 `run()`，不因失配触发停机 |

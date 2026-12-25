@@ -68,33 +68,27 @@ final class SupervisorTest extends ProcessTestCase
         }
     }
 
-    public function testFirstHandleFailureLeavesRegistrationClosed(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testHandleFailureClosesRegistrationAndPreservesStartedChildren(bool $startFirst): void
     {
         $registry = new ProcessRegistry();
-        $registry->addProcess($this->idle($this->config('a')->setRedirectStdinStdout(true)));
-        $supervisor = new ProcessSupervisor($registry);
-        $this->throws(InvalidArgumentException::class, $supervisor->start(...));
-        self::assertFalse($supervisor->hasChildren());
-        self::assertFalse($supervisor->stop('a'));
-        $this->throws(LogicException::class, fn() => $registry->addProcess($this->idle($this->config('b'))));
-    }
-
-    public function testBatchStartIdentifiesTheInvalidPipeAndKeepsEarlierChildren(): void
-    {
-        $registry = new ProcessRegistry();
-        $invalid = $this->idle($this->config('orders/1')->setRedirectStdinStdout(true));
-        $registry->addProcess($this->idle($this->config('orders/0')))
-            ->addProcess($invalid)
-            ->addProcess($this->idle($this->config('orders/2')));
+        if ($startFirst) {
+            $registry->addProcess($this->idle($this->config('a')));
+        }
+        $failure = new RuntimeException('handle creation failed');
+        $process = $this->getMockBuilder(AbstractProcess::class)
+            ->setConstructorArgs([$this->config('b')])
+            ->onlyMethods(['getSwooleProcess', 'run'])->getMock();
+        $process->expects(self::once())->method('getSwooleProcess')->willThrowException($failure);
+        $registry->addProcess($process)->addProcess($this->idle($this->config('c')));
         $supervisor = new ProcessSupervisor($registry);
         try {
-            $error = $this->throws(InvalidArgumentException::class, $supervisor->start(...));
-            self::assertStringContainsString('[orders/1]', $error->getMessage());
-            self::assertStringContainsString(str_replace("\0", ' ', $invalid::class), $error->getMessage());
-            self::assertStringContainsString('Redirection requires STREAM without Pipe events.', $error->getMessage());
-            self::assertTrue($supervisor->hasChildren());
-            self::assertFalse($supervisor->stop('orders/1'));
-            self::assertFalse($supervisor->stop('orders/2'));
+            self::assertSame($failure, $this->throws(RuntimeException::class, $supervisor->start(...)));
+            self::assertSame($startFirst, $supervisor->hasChildren());
+            self::assertFalse($supervisor->stop('b'));
+            self::assertFalse($supervisor->stop('c'));
+            $this->throws(LogicException::class, fn() => $registry->addProcess($this->idle($this->config('d'))));
         } finally {
             $this->finish($supervisor);
         }

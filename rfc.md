@@ -77,9 +77,11 @@
 
 ### 3.1 业务入口与空闲常驻
 
-`AbstractProcess` 只接收一个 `ProcessConfig`。`processId` 和 Socket 子类的监听地址（`socketFile` 或 `host`、`port`）在构造时确定，只提供 Getter。所有配置 Setter 返回 `static`，支持链式调用。名称和分组须在 `addProcess()` 前设置，Pipe 和协程选项须在首次创建原生句柄前确定，其余配置须在挂载或启动前完成。组件不复制或冻结配置，越界修改由调用方负责。
+`AbstractProcess` 只接收一个 `ProcessConfig`。`processId` 和 Socket 子类的监听地址（`socketFile` 或 `host`、`port`）在构造时确定，只提供 Getter。所有配置 Setter 返回 `static`，支持链式调用。
 
-**配置检查时机。** `addProcess()` 检查名称和分组，`getSwooleProcess()` 首次创建句柄时检查 Pipe 组合。TCP 和 Unix 配置在 `setEnableCoroutine(false)` 时直接拒绝关闭协程。绕过 Setter 或重写 Getter 导致的问题由调用方负责。
+**所有配置须在注册定义或首次获取原生句柄前完成，以先发生者为准。** `addProcess()` 或 `getSwooleProcess()` 任一成功后，再修改任何配置都属于错误用法。普通进程、TCP 和 Unix 进程遵循同一约定。组件不复制或冻结配置，后续修改造成的后果由调用方承担。
+
+**配置检查时机。** `addProcess()` 检查名称和分组。先注册时，在绑定前检查 Pipe 组合。先取句柄时，在创建句柄前检查。任一操作成功后不再复查 Pipe 组合。TCP 和 Unix 配置在 `setEnableCoroutine(false)` 时直接拒绝关闭协程。绕过 Setter 或重写 Getter 导致的问题由调用方负责。
 
 **获取句柄与绑定 Registry 不分先后。** `getSwooleProcess()` 首次调用时创建原生句柄，以后返回同一对象。`addProcess()` 校验并绑定定义，不重建句柄。提前取得句柄时，也应在挂载或启动前完成绑定。调用方不得绕过运行方自行启动已绑定的进程，或将已启动的原生句柄交给 Registry 接管。
 
@@ -89,7 +91,7 @@
 
 业务可以使用同步循环。长时间占用执行线程会延迟心跳、Pipe 和信号回调，开启协程也需要业务让出执行权。组件不另设线程维持心跳，也不保证阻塞期间及时响应停机。
 
-**Pipe、标准流重定向和可读监听默认都关闭。** `setPipeType()` 只接受整型枚举 `PipeType`，默认 `PipeType::NONE`。重定向要求 `PipeType::STREAM`，可读监听允许 `PipeType::STREAM` 或 `PipeType::DGRAM`。重定向与可读监听互斥。每个 Setter 只修改自己的属性，调用顺序不限。创建句柄时组合仍有冲突则抛出 `InvalidArgumentException`，消息包含进程 Key、具体类名和冲突原因。单独取句柄、Server 挂载与 Supervisor 启动遵循同一规则。详见 [Pipe 组合规则](design.md#pipe-setters)。
+**Pipe、标准流重定向和可读监听默认都关闭。** `setPipeType()` 只接受整型枚举 `PipeType`，默认 `PipeType::NONE`。重定向要求 `PipeType::STREAM`，可读监听允许 `PipeType::STREAM` 或 `PipeType::DGRAM`。重定向与可读监听互斥。每个 Setter 只修改自己的属性，调用顺序不限。组合冲突时抛出 `InvalidArgumentException`，消息包含进程 Key、具体类名和冲突原因。失败不绑定实例、不占用 Key、不创建句柄，允许修正后重试。详见 [Pipe 组合规则](design.md#pipe-setters)。
 
 `enablePipeEvent = true` 时，基类负责注册和撤销 Pipe 可读监听，将可读事件交给 `onPipeReadable(Swoole\Process $process): void`。业务负责读取、处理 EOF 和错误，可以提前撤销监听。基类不探测对端状态，也不识别业务替换的监听。替换监听的后果由业务承担。需要自行管理事件时，保持 `enablePipeEvent = false`。详见[监听约定](design.md#pipe-review)。
 
@@ -370,7 +372,7 @@ $drain = static function (array $expiredIds = []) use ($supervisor, &$shutdownRe
 | 注册关闭 | Supervisor 初次检查环境或空集合失败仍可追加。关闭注册后即使创建句柄、挂载或启动失败，也不可追加或切换运行方。已有定义仍可重新拉起，原生 Worker 可继续登记 |
 | 挂载失败 | 编号 `0` 成功。`false` 或抛错立即中断，父进程不包装 `ProcessException`。无重试、回滚或已挂载列表 |
 | 强制心跳与停报 | 无 Pipe、空入口时仍按 100 ms 调度。首拍失配仍进入业务，周期失配只撤销心跳。脱离 Registry 且无持续事件时可自然退出 |
-| Pipe 与异常 | 创建句柄时校验最终组合，冲突消息包含 Key、类名和原因。每个独立入口对本次捕获的 `ProcessException` 通知一次，钩子重抛时保持同一对象 |
+| Pipe 与异常 | 注册或首次取句柄时校验最终组合，以先发生者为准，冲突消息包含 Key、类名和原因。每个独立入口对本次捕获的 `ProcessException` 通知一次，钩子重抛时保持同一对象 |
 | Socket | IPv4、IPv6 地址族选择正确。关闭前先清空监听属性，被唤醒的协程正常收尾。验证动态端口、端口复用、Unix 路径清理和接收时资源耗尽不重试 |
 | 关闭 | 进入清理就通知一次，不要求入口已执行或存在协程。停报失败不跳过通知。业务自行清理资源 |
 | 初始化与观测错误 | 登记失败不占用本地资格。成功登记后准备失败保留代次，清理且不进入 `run()`。异常被处理后不强制退出码。原生 Worker 异常由宿主接收 |
