@@ -49,7 +49,10 @@ final class SupervisorTest extends ProcessTestCase
             $this->throws(LogicException::class, fn() => (new ProcessSupervisor($r))->start());
             $this->throws(LogicException::class, fn() => $r->addProcess($this->idle($this->config('b'))));
             $this->throws(LogicException::class, fn() => $s->startProcess('0'));
-            $this->throws(InvalidArgumentException::class, fn() => $s->stop('missing'));
+            $this->throws(InvalidArgumentException::class, fn() => $s->startProcess('missing'));
+            self::assertFalse($s->stop('missing'));
+            self::assertFalse($s->kill('missing'));
+            self::assertFalse($s->restart('missing'));
             self::assertFalse($s->wait(false));
             self::assertTrue($s->hasChildren());
             $s->shutdown();
@@ -63,6 +66,17 @@ final class SupervisorTest extends ProcessTestCase
         } finally {
             $this->finish($s);
         }
+    }
+
+    public function testFirstHandleFailureLeavesRegistrationClosed(): void
+    {
+        $registry = new ProcessRegistry();
+        $registry->addProcess($this->idle($this->config('a')->setRedirectStdinStdout(true)));
+        $supervisor = new ProcessSupervisor($registry);
+        $this->throws(InvalidArgumentException::class, $supervisor->start(...));
+        self::assertFalse($supervisor->hasChildren());
+        self::assertFalse($supervisor->stop('a'));
+        $this->throws(LogicException::class, fn() => $registry->addProcess($this->idle($this->config('b'))));
     }
 
     #[TestWith([PipeType::NONE])]

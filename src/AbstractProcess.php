@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace EasySwoole\Process;
 
 use EasySwoole\Process\Exception\ProcessException;
+use InvalidArgumentException;
 use LogicException;
 use RuntimeException;
 use Swoole\Event;
@@ -33,10 +34,19 @@ abstract class AbstractProcess
     public function getSwooleProcess(): Process
     {
         if ($this->process === null) {
+            $type = $this->config->getPipeType();
+            $redirect = $this->config->isRedirectStdinStdout();
+            $listen = $this->config->isEnablePipeEvent();
+            if ($redirect && ($type !== PipeType::STREAM || $listen)) {
+                throw new InvalidArgumentException('Redirection requires STREAM without Pipe events.');
+            }
+            if ($listen && $type === PipeType::NONE) {
+                throw new InvalidArgumentException('Pipe events require STREAM or DGRAM.');
+            }
             $this->process = new Process(
                 $this->enter(...),
-                $this->config->isRedirectStdinStdout(),
-                $this->config->getPipeType()->value,
+                $redirect,
+                $type->value,
                 $this->config->isEnableCoroutine()
             );
         }

@@ -53,12 +53,6 @@ abstract class AbstractSocketProcess extends AbstractProcess
                     case SOCKET_ECONNABORTED:
                     case SOCKET_ETIMEDOUT:
                         continue 2;
-                    case SOCKET_EMFILE:
-                    case SOCKET_ENFILE:
-                    case SOCKET_ENOBUFS:
-                    case SOCKET_ENOMEM:
-                        Coroutine::sleep(0.1);
-                        continue 2;
                     default:
                         throw $this->socketError('accept', $server);
                 }

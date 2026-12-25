@@ -35,7 +35,7 @@ class ProcessRegistry
         $this->requireOpen();
         $config = $process->getConfig();
         $id = $config->getProcessId();
-        Validation::identity($id, $config->getProcessName(), $config->getProcessGroup());
+        Validation::nameAndGroup($id, $config->getProcessName(), $config->getProcessGroup());
         if (isset($this->processes[$id]) || $this->table->exists($id)) {
             throw new LogicException("Process [$id] is already registered.");
         }
@@ -65,17 +65,10 @@ class ProcessRegistry
         }
     }
 
-    /** @internal Check definition identities before closing registration for either owner. */
+    /** @internal */
     public function closeRegistration(): void
     {
         $this->requireOpen();
-        foreach ($this->processes as $id => $process) {
-            $config = $process->getConfig();
-            if ($config->getProcessId() !== (string) $id) {
-                throw new LogicException("Definition key changed for [$id].");
-            }
-            Validation::identity((string) $id, $config->getProcessName(), $config->getProcessGroup());
-        }
         $this->registrationClosed = true;
     }
 
@@ -91,11 +84,7 @@ class ProcessRegistry
     public function registerProcess(AbstractProcess $process): ProcessReporter
     {
         $config = $process->getConfig();
-        $id = $config->getProcessId();
-        if ($this->getProcess($id) !== $process) {
-            throw new LogicException("Process [$id] does not belong to this registry.");
-        }
-        return $this->register($id, $config->getProcessName(), $config->getProcessGroup(), true);
+        return $this->register($config->getProcessId(), $config->getProcessName(), $config->getProcessGroup(), true);
     }
 
     public function getProcessInfo(string $processId): ?array

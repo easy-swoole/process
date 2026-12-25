@@ -19,9 +19,8 @@ final class Validation
         }
     }
 
-    public static function identity(string $id, string $name, string $group): void
+    public static function nameAndGroup(string $id, string $name, string $group): void
     {
-        self::id($id);
         if (strlen($name) > self::NAME_BYTES || self::blank($name)) {
             throw new InvalidArgumentException("Invalid processName for [$id].");
         }

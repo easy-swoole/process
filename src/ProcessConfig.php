@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace EasySwoole\Process;
 
 use EasySwoole\Process\Internal\Validation;
-use InvalidArgumentException;
 
 class ProcessConfig
 {
@@ -32,9 +31,6 @@ class ProcessConfig
 
     public function setProcessName(string $name): static
     {
-        if (strlen($name) > Validation::NAME_BYTES) {
-            throw new InvalidArgumentException('processName exceeds 256 bytes.');
-        }
         $this->processName = $name;
         return $this;
     }
@@ -46,9 +42,6 @@ class ProcessConfig
 
     public function setProcessGroup(string $group): static
     {
-        if (strlen($group) > Validation::GROUP_BYTES) {
-            throw new InvalidArgumentException('processGroup exceeds 128 bytes.');
-        }
         $this->processGroup = $group;
         return $this;
     }
@@ -82,7 +75,6 @@ class ProcessConfig
 
     public function setRedirectStdinStdout(bool $enabled): static
     {
-        self::validatePipe($this->pipeType, $enabled, $this->enablePipeEvent);
         $this->redirectStdinStdout = $enabled;
         return $this;
     }
@@ -94,7 +86,6 @@ class ProcessConfig
 
     public function setPipeType(PipeType $type): static
     {
-        self::validatePipe($type, $this->redirectStdinStdout, $this->enablePipeEvent);
         $this->pipeType = $type;
         return $this;
     }
@@ -106,7 +97,6 @@ class ProcessConfig
 
     public function setEnablePipeEvent(bool $enabled): static
     {
-        self::validatePipe($this->pipeType, $this->redirectStdinStdout, $enabled);
         $this->enablePipeEvent = $enabled;
         return $this;
     }
@@ -114,15 +104,5 @@ class ProcessConfig
     public function isEnablePipeEvent(): bool
     {
         return $this->enablePipeEvent;
-    }
-
-    private static function validatePipe(PipeType $type, bool $redirect, bool $listen): void
-    {
-        if ($redirect && ($type !== PipeType::STREAM || $listen)) {
-            throw new InvalidArgumentException('Redirection requires STREAM without Pipe events.');
-        }
-        if ($listen && $type === PipeType::NONE) {
-            throw new InvalidArgumentException('Pipe events require STREAM or DGRAM.');
-        }
     }
 }

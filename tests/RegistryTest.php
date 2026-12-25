@@ -36,8 +36,6 @@ final class RegistryTest extends ProcessTestCase
         foreach (['', ' ', '　', "\0a", str_repeat('a', 64)] as $id) {
             $this->throws(InvalidArgumentException::class, fn() => new ProcessConfig($id));
         }
-        $this->throws(InvalidArgumentException::class, fn() => $config->setProcessName(str_repeat('名', 86)));
-        $this->throws(InvalidArgumentException::class, fn() => $config->setProcessGroup(str_repeat('组', 43)));
         $this->throws(InvalidArgumentException::class, fn() => new ProcessRegistry(0));
 
         foreach ([new TcpProcessConfig('::1', 0), new UnixProcessConfig('/tmp/unused')] as $socket) {
@@ -53,24 +51,49 @@ final class RegistryTest extends ProcessTestCase
         self::assertTrue((new TcpProcessConfig('127.0.0.1', 0))->isReusePort());
     }
 
-    public function testInvalidPipeChangesAreAtomic(): void
+    public function testNameAndGroupLimitsApplyAtRegistration(): void
     {
-        $config = new ProcessConfig();
+        $registry = new ProcessRegistry();
+        $config = $this->config('a')->setProcessName(str_repeat('名', 86));
+        $process = $this->idle($config);
+        $this->throws(InvalidArgumentException::class, fn() => $registry->addProcess($process));
+        $config->setProcessName(str_repeat('n', 256))->setProcessGroup(str_repeat('组', 43));
+        $this->throws(InvalidArgumentException::class, fn() => $registry->addProcess($process));
+        $config->setProcessGroup(str_repeat('g', 128));
+        $registry->addProcess($process);
+        self::assertSame($process, $registry->getProcess('a'));
+    }
+
+    public function testPipeOptionsCanBeSetInEitherOrder(): void
+    {
+        $config = $this->config('pipe');
         $this->throws(TypeError::class, fn() => $config->setPipeType(1));
-        $this->throws(InvalidArgumentException::class, fn() => $config->setEnablePipeEvent(true));
-        $this->throws(InvalidArgumentException::class, fn() => $config->setRedirectStdinStdout(true));
-        $config->setPipeType(PipeType::STREAM)->setRedirectStdinStdout(true);
-        $this->throws(InvalidArgumentException::class, fn() => $config->setEnablePipeEvent(true));
-        $this->throws(InvalidArgumentException::class, fn() => $config->setPipeType(PipeType::DGRAM));
-        self::assertSame(PipeType::STREAM, $config->getPipeType());
-        self::assertFalse($config->isEnablePipeEvent());
+        $process = $this->idle($config);
+        (new ProcessRegistry())->addProcess($process);
+        $config->setEnablePipeEvent(true)->setPipeType(PipeType::DGRAM);
+        self::assertInstanceOf(Process::class, $process->getSwooleProcess());
+
+        $redirect = (new ProcessConfig())->setRedirectStdinStdout(true)->setPipeType(PipeType::STREAM);
+        self::assertInstanceOf(Process::class, $this->idle($redirect)->getSwooleProcess());
+    }
+
+    public function testInvalidPipeCombinationFailsOnlyAtHandleCreation(): void
+    {
+        $config = (new ProcessConfig())->setEnablePipeEvent(true);
+        $process = $this->idle($config);
+        $this->throws(InvalidArgumentException::class, $process->getSwooleProcess(...));
+        $config->setEnablePipeEvent(false)->setRedirectStdinStdout(true);
+        $this->throws(InvalidArgumentException::class, $process->getSwooleProcess(...));
+        $config->setPipeType(PipeType::DGRAM);
+        $this->throws(InvalidArgumentException::class, $process->getSwooleProcess(...));
+        $config->setPipeType(PipeType::STREAM)->setEnablePipeEvent(true);
+        $this->throws(InvalidArgumentException::class, $process->getSwooleProcess(...));
         self::assertTrue($config->isRedirectStdinStdout());
-        $config->setRedirectStdinStdout(false)->setEnablePipeEvent(true);
-        $this->throws(InvalidArgumentException::class, fn() => $config->setRedirectStdinStdout(true));
-        self::assertFalse($config->isRedirectStdinStdout());
-        $this->throws(InvalidArgumentException::class, fn() => $config->setPipeType(PipeType::NONE));
-        self::assertSame(PipeType::STREAM, $config->getPipeType());
         self::assertTrue($config->isEnablePipeEvent());
+        $config->setRedirectStdinStdout(false);
+        self::assertSame(PipeType::STREAM, $config->getPipeType());
+        $handle = $process->getSwooleProcess();
+        self::assertSame($handle, $process->getSwooleProcess());
     }
 
     public function testDefinitionOwnershipAndSources(): void
@@ -92,7 +115,6 @@ final class RegistryTest extends ProcessTestCase
         $other = new ProcessRegistry();
         $this->throws(LogicException::class, fn() => $other->addProcess($a));
         $this->throws(LogicException::class, fn() => $registry->addProcess($this->idle($config)));
-        $this->throws(LogicException::class, fn() => $registry->registerProcess($this->idle($config)));
         $this->throws(LogicException::class, fn() => $registry->registerCurrent('0', 'w', 'g'));
         $registry->registerCurrent('worker', 'w', 'g');
         $this->throws(LogicException::class, fn() => $registry->addProcess($this->idle($this->config('worker'))));
@@ -246,18 +268,25 @@ final class RegistryTest extends ProcessTestCase
         self::assertTrue($registry->registerCurrent('w', 'w', 'g')->heartBeat());
     }
 
-    public function testPreflightLeavesRegistrationOpenButFirstAttachExceptionClosesIt(): void
+    public function testPipeFailureDuringAttachmentLeavesRegistrationClosed(): void
     {
         $registry = new ProcessRegistry();
-        $config = $this->config('a');
-        $registry->addProcess($this->idle($config));
-        $config->setProcessGroup(' ');
+        $registry->addProcess($this->idle($this->config('a')));
+        $registry->addProcess($this->idle($this->config('b')->setEnablePipeEvent(true)));
+        $server = $this->createMock(Server::class);
+        $server->expects(self::once())->method('addProcess')->willReturn(0);
+        $this->throws(InvalidArgumentException::class, fn() => $registry->attachToServer($server));
+        $this->throws(LogicException::class, fn() => $registry->attachToServer($server));
+        $this->throws(LogicException::class, fn() => $registry->addProcess($this->idle($this->config('c'))));
+    }
+
+    public function testFirstAttachExceptionClosesRegistration(): void
+    {
+        $registry = new ProcessRegistry();
+        $registry->addProcess($this->idle($this->config('a')));
         $server = $this->createMock(Server::class);
         $failure = new RuntimeException('native attach failure');
         $server->expects(self::once())->method('addProcess')->willThrowException($failure);
-        $this->throws(InvalidArgumentException::class, fn() => $registry->attachToServer($server));
-        $config->setProcessGroup('test');
-        $registry->addProcess($this->idle($this->config('b')));
         self::assertSame($failure, $this->throws(RuntimeException::class, fn() => $registry->attachToServer($server)));
         $this->throws(LogicException::class, fn() => (new ProcessSupervisor($registry))->start());
         $this->throws(LogicException::class, fn() => $registry->addProcess($this->idle($this->config('c'))));

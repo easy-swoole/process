@@ -109,7 +109,7 @@ class ProcessSupervisor
     {
         $this->start();
         while ($this->hasChildren()) {
-            if (!$this->wait() && $this->hasChildren()) {
+            if (!$this->wait()) {
                 throw new RuntimeException('Blocking wait returned no result with children still pending.');
             }
         }
@@ -167,7 +167,6 @@ class ProcessSupervisor
     private function request(string $id, string $intent): bool
     {
         $this->requireOwner();
-        $process = $this->definition($id);
         if (!isset($this->children[$id])) {
             return false;
         }
@@ -184,6 +183,7 @@ class ProcessSupervisor
             $pid = $this->children[$id]['pid'];
             $signal = $intent === self::KILL ? SIGKILL : SIGTERM;
             if (!Process::kill($pid, $signal)) {
+                $process = $this->definition($id);
                 throw new RuntimeException("Failed to send signal $signal to [$id] [" . $process::class . "] PID $pid.");
             }
         }

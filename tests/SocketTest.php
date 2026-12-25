@@ -21,6 +21,45 @@ use Throwable;
 
 final class SocketTest extends ProcessTestCase
 {
+    #[TestWith([SOCKET_EMFILE])]
+    #[TestWith([SOCKET_ENFILE])]
+    #[TestWith([SOCKET_ENOBUFS])]
+    #[TestWith([SOCKET_ENOMEM])]
+    public function testAcceptRetriesTransientErrorsButReportsResourceFailure(int $error): void
+    {
+        $reported = new Atomic();
+        $process = new class($this->config('accept')->setArg([$error, $reported])) extends AbstractSocketProcess {
+            protected function run(mixed $arg): void
+            {
+                $server = new class(AF_INET, SOCK_STREAM) extends Socket {
+                    public array $errors;
+
+                    public function accept(float $timeout = 0): Socket|false
+                    {
+                        $this->errCode = array_shift($this->errors) ?? throw new LogicException('Unexpected retry.');
+                        return false;
+                    }
+                };
+                $server->errors = [SOCKET_EINTR, SOCKET_EAGAIN, SOCKET_ECONNABORTED, SOCKET_ETIMEDOUT, $arg[0]];
+                $server->bind('127.0.0.1', 0);
+                $this->listen($server, 16, false);
+            }
+
+            protected function onAccept(Socket $client): void
+            {
+            }
+
+            protected function onException(Throwable $throwable): void
+            {
+                if ($throwable instanceof RuntimeException) {
+                    $this->getConfig()->getArg()[1]->set($throwable->getCode());
+                }
+            }
+        };
+        $this->reap($process->getSwooleProcess()->start());
+        self::assertSame($error, $reported->get());
+    }
+
     public function testTcpDispatchAndShutdown(): void
     {
         foreach (['127.0.0.1', '::1'] as $host) {

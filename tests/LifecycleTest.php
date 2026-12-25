@@ -266,7 +266,13 @@ final class LifecycleTest extends ProcessTestCase
                 $this->getConfig()->getArg()->add(10);
             }
         };
-        $process->bindRegistry(new ProcessRegistry());
+        $registry = new class extends ProcessRegistry {
+            public function registerProcess(AbstractProcess $process): ProcessReporter
+            {
+                throw new LogicException('Registration failed.');
+            }
+        };
+        $registry->addProcess($process);
         $exit = $this->reap($process->getSwooleProcess()->start());
         self::assertSame(0, $exit['code']);
         self::assertSame(11, $state->get());

@@ -45,7 +45,8 @@ final class ProcessTable
     {
         $name = $registration['processName'];
         $group = $registration['processGroup'];
-        Validation::identity($processId, $name, $group);
+        Validation::id($processId);
+        Validation::nameAndGroup($processId, $name, $group);
         $source = $registration['custom'] ? 1 : 2;
         $old = $this->read($processId);
         if ($old !== null && $old['source'] !== $source) {
