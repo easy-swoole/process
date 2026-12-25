@@ -108,7 +108,9 @@
 
 ### 3.2 Socket 服务与停机通知
 
-`AbstractTcpProcess` 和 `AbstractUnixProcess` 继承 `AbstractSocketProcess`，各自在 `run()` 中创建并绑定 Socket。共同基类负责监听、分发连接和关闭监听。业务继承对应的 TCP 或 Unix 进程类，实现 `onAccept()`。两类服务都允许重写 `run()`，需要内置监听时由业务调用 `parent::run($arg)`。
+业务使用内置 TCP 或 Unix 服务时，分别继承 `AbstractTcpProcess` 或 `AbstractUnixProcess`，实现 `onAccept()`。两类服务都允许重写 `run()`，需要内置监听时由业务调用 `parent::run($arg)`。完全自行实现 Socket 服务时，直接继承 `AbstractProcess`。
+
+`AbstractSocketProcess` 标记为 `@internal`，仅供上述两类进程复用监听、连接分发和关闭逻辑。业务不应直接继承它。组件不为直接继承内部类的用法增加运行时检查或配置适配，后果由调用方承担。
 
 `TcpProcessConfig` 和 `UnixProcessConfig` 各自直接继承 `ProcessConfig`，独立维护监听参数。TCP 和 Unix 服务都依赖协程，调用方须保持默认的协程设置。组件不拦截 `setEnableCoroutine(false)`，也不自动恢复协程，违规关闭导致的问题由调用方承担。
 
@@ -120,14 +122,15 @@ TCP 和 Unix 子类可重写 `createSocket()`，返回尚未绑定的原生 Sock
 
 - 两类服务的 `backlog` 默认 2048。TCP 使用 IP 字面地址，`host` 含冒号时选择 `AF_INET6`，否则选择 `AF_INET`。组件不解析域名，不额外检查地址、端口、路径或 backlog 的合理性。配置按原值传递，底层自行解释参数。原生操作明确失败时报告错误。
 - `accept()` 遇到中断、暂时不可读、连接中止或超时可继续接收。文件描述符、缓冲区或内存耗尽时结束接收循环，异常交给 `onException()`，组件不延迟重试。
-- `getSocketServer(): ?Socket` 返回当前持有的原生监听 Socket。监听尚未建立、建立失败或父类清理已清空引用时返回 `null`，由业务自行判断。
+- `getSocketServer(): ?Socket` 返回当前持有的原生监听 Socket。监听尚未建立、建立失败或已清空引用时返回 `null`，由业务自行判断。
+- `closeSocketServer(): void` 允许子类单独关闭监听，不触发停机、不停止心跳、不关闭已交付的客户端。业务处理初始化或接收循环异常后，自行决定是否调用该方法。组件不会因异常被处理或 `acceptLoop()` 返回而自动关闭监听。
 - TCP 的 `reusePort` 默认开启，可显式关闭。端口 `0` 表示动态分配。监听成功后，子类自行调用 `getsockname()` 获取实际地址，配置保留原值。
 - Unix Socket 路径由业务保证独占。启动时只清理该路径上残留的 Socket 文件，拒绝删除普通文件、目录和符号链接。正常关闭交给原生 Socket 释放。组件不探测对端、不更改权限、属主、属组或 `umask`。详见[服务约定](design.md#socket-lifecycle)。
 
 **`onShutDown()` 与 `run()` 相互独立。** 首次进入 `cleanup()` 就安排停机通知，即使 `run()` 尚未调用或仍在执行。信号、初始化异常、自然退出和 PHP 退出兜底共用此入口，每次运行最多通知一次。组件依次撤销心跳、移除 Pipe 监听、通知 Reporter 停报。任一步抛错时，后续内部步骤跳过，`finally` 仍调用 `onShutDown()`。
 
 - 回调执行时不保证有活跃事件循环或协程上下文。业务自行判断资源是否初始化、当前能否等待，并负责停止接单、撤销自建事件和排空任务。组件只清理自身资源，允许 Timer 和监听已被释放。
-- `AbstractSocketProcess` 在 `onShutDown()` 中先保存监听 Socket 的局部引用，再将属性置空，最后关闭局部引用。被 `close()` 唤醒的 `accept()` 看到空引用时正常结束。`onListenReady()` 或串行 `onAccept()` 恢复后，基类在下一次 `accept()` 前检查监听是否仍存在。覆盖关闭钩子时须调用 `parent::onShutDown()`。业务初始化可能暂停时，业务自行处理停机后是否继续调用 `parent::run()`。
+- `AbstractSocketProcess` 的默认 `onShutDown()` 调用 `closeSocketServer()`，先清空监听属性，再关闭原 Socket。被 `close()` 唤醒的 `accept()` 看到空引用时正常结束。`onListenReady()` 或串行 `onAccept()` 恢复后，基类在下一次 `accept()` 前检查监听是否仍存在。覆盖关闭钩子时须调用 `parent::onShutDown()`。业务初始化可能暂停时，业务自行处理停机后是否继续调用 `parent::run()`。
 - `shutdownAt` 表示本代上报了关闭通知。进程仍可能在排空。强杀或崩溃时可能完全没有通知。
 
 ### 3.3 原始异常与进程身份

@@ -211,7 +211,7 @@ src/
 │   ├── ProcessTable.php        登记换代、分组写入与代次校验
 │   └── Validation.php          进程 Key、名称与分组校验
 └── Socket/
-    ├── AbstractSocketProcess.php 监听、分发连接与关闭监听
+    ├── AbstractSocketProcess.php TCP 和 Unix 的内部公共实现
     ├── AbstractUnixProcess.php   Unix Socket 服务进程
     ├── UnixProcessConfig.php     Unix Socket 监听路径和选项
     ├── AbstractTcpProcess.php    TCP 服务进程
@@ -234,7 +234,7 @@ src/
 | 宿主 Worker 事件处理器 | `ProcessReporter`、`Swoole\Timer` | 宿主登记后自行调度心跳，退出时清理自己的 Timer |
 | Bridge 与 CLI | `ProcessRegistry` 返回的进程运行信息 | 查询端接收核验后的数据，不持有可写共享表或进程句柄 |
 | `AbstractTcpProcess`、`AbstractUnixProcess` | `AbstractSocketProcess`、各自的配置、`Swoole\Coroutine\Socket` | 各自实现 `run()`，创建并绑定 Socket，向父类传递监听参数 |
-| `AbstractSocketProcess` | `AbstractProcess`、已绑定的 Socket、`backlog`、TCP 或 Unix 配置 | 统一监听、分发连接和关闭监听。进入循环前读取一次 `asyncCallback` |
+| `AbstractSocketProcess`（`@internal`） | `AbstractProcess`、已绑定的 Socket、`backlog`、TCP 或 Unix 配置 | 统一监听、分发连接和关闭监听。进入循环前读取一次 `asyncCallback` |
 
 `Task`、`Crontab`、`Rpc`、`FastCache`、`Bridge` 及框架单例均属于接入方。进程包不依赖它们。示例中的 `Throwable` 指 PHP 的 `\Throwable`，`Socket` 指 `Swoole\Coroutine\Socket`。
 
@@ -623,12 +623,13 @@ TcpProcessConfig extends ProcessConfig
   public setAsyncCallback(bool $enabled): static
   public isAsyncCallback(): bool
 
-abstract AbstractSocketProcess extends AbstractProcess
+@internal abstract AbstractSocketProcess extends AbstractProcess
   @internal final protected invokeRun(): bool
   protected listen(Socket $server, int $backlog): void
   protected acceptLoop(bool $asyncCallback): void
   protected handleConnection(Socket $client): void
   protected getSocketServer(): ?Socket
+  protected closeSocketServer(): void
   protected onListenReady(): void
   protected abstract onAccept(Socket $client): void
   protected onShutDown(): void
@@ -1405,6 +1406,8 @@ Supervisor 不检查 SAPI、协程上下文或异步线程状态。违反原生�
 
 ### 9.1 监听、分发与业务扩展
 
+`AbstractSocketProcess` 是包内公共实现。业务通过 `AbstractUnixProcess` 或 `AbstractTcpProcess` 使用下述受保护的扩展方法，完全自行实现 Socket 服务时继承 `AbstractProcess`。两个服务基类的构造函数分别约束配置类型，内部实现可以直接调用 `isAsyncCallback()`。`@internal` 不在运行时限制继承。业务直接继承内部类或传入不匹配的配置时，自行承担后果。
+
 `AbstractUnixProcess` 和 `AbstractTcpProcess` 分别接收专用配置，在各自的 `run()` 中创建并绑定 Socket。绑定成功后，调用 `$this->listen($server, $config->getBacklog())` 建立监听并触发 `onListenReady()`。`parent::run($arg)` 至此返回，子类可继续执行初始化代码。
 
 两者均要求协程环境。业务实现 `onAccept(Socket $client)`，可覆盖 `onListenReady()`。服务基类的 `run()` 可以重写，业务如需内置监听循环，自行决定何时调用 `parent::run($arg)`。遗漏父类调用，组件不会自动补启动。
@@ -1440,7 +1443,9 @@ Supervisor 不检查 SAPI、协程上下文或异步线程状态。违反原生�
 
 ### 9.4 关闭与初始化交错
 
-`AbstractSocketProcess` 为每个实例保存私有的 `?Socket $socketServer`。`onShutDown()` 先把 `$this->socketServer` 保存到局部变量 `$server`，再将 `$this->socketServer` 置为 `null`，最后执行 `$server?->close()`。没有监听时跳过关闭。即使 `close()` 立即唤醒等待中的 `accept()`，协程也能看到空引用并正常结束。清理不调用 `getSocketServer()`，不增加停机标记。
+`AbstractSocketProcess` 的默认 `onShutDown()` 调用 `closeSocketServer()`。子类也可单独调用该方法停止接收新连接，进程、心跳和已交付的连接不受影响。业务处理异常或重写的 `acceptLoop()` 返回时，组件不会据此关闭监听。
+
+`closeSocketServer()` 先把 `$this->socketServer` 保存到局部变量 `$server`，再将 `$this->socketServer` 置为 `null`，最后执行 `$server?->close()`。没有监听时跳过关闭。即使 `close()` 立即唤醒等待中的 `accept()`，协程也能看到空引用并正常结束。清理不调用 `getSocketServer()`，不增加停机标记。
 
 第一次和后续每次调用 `accept()` 前都检查监听引用。若 `onListenReady()` 或串行 `onAccept()` 在协程挂起期间收到停机通知，恢复后看到引用已清空就结束循环。正在等待的 `accept()` 因主动关闭而返回也按正常收尾处理。
 
@@ -1491,6 +1496,7 @@ Supervisor 不检查 SAPI、协程上下文或异步线程状态。违反原生�
 | 查询契约 | 检查 `registeredAt`、`lastHeartbeatAt`、`shutdownAt`、`maxHeartbeatDelayAt` 和各毫秒时长。名称和分组为字符串。单条缺失为 `null`，空列表为 `[]`。数字字符串 Key 仍保留行内字符串 ID，内部 `-1` 和代次标记不外泄 |
 | 协作停止 | `run()` 仍在等待时触发停机通知。重复信号、异常和 PHP 退出兜底最多执行一次钩子。验证业务清理自身 Timer、连接和协程，组件不全局清理 |
 | Socket 服务 | 默认开启协程。`setAsyncCallback(false)` 保持协程开启，继承的协程开关按传入值保存。监听地址无 Setter，backlog 默认 2048。配置阶段不额外限制业务参数，原生操作失败不降级。接收遇到临时错误继续，资源耗尽直接报告异常。监听期间取得原生 Socket，建立前和建立失败后返回 `null`。未建监听时父类仍可清理。验证重写入口及调用父类关闭方法 |
+| 主动关闭监听 | 业务处理监听初始化异常后，监听仍由子类持有。调用 `closeSocketServer()` 后引用为空，受管进程继续心跳，后续正常停机可再次调用该方法 |
 | 监听期间关闭 | 模拟 `close()` 立即唤醒等待中的 `accept()`，确认属性已置空，正常结束且不报错。分别暂停 `onListenReady()` 和串行 `onAccept()`，执行父类关闭后恢复。此时 `getSocketServer()` 返回 `null`，监听循环不再调用 `accept()` |
 | TCP | 验证 IPv4、IPv6 字面地址选择，端口复用及关闭 `reusePort`。端口为 0 时实际端口可从原生 Socket 读取，配置仍为 0 |
 | Unix | 在独占目录中验证强杀后重新绑定残留路径，拒绝普通文件、目录、符号链接和悬空链接。正常关闭释放原生监听，不修改业务的 `umask` 和权限设置 |

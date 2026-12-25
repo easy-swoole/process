@@ -910,7 +910,7 @@ $config->setPipeType(\EasySwoole\Process\PipeType::DGRAM)
 - **启动监听**　通常只需实现 `onAccept()`。如果重写 `run($arg)`，记得调用 `parent::run($arg)`。它在建立监听并执行 `onListenReady()` 后返回。等你的 `run()` 正常返回，组件才开始接收连接。不要在里面等待第一条连接。
 - **处理连接**　业务负责关闭客户端。`onAccept()` 抛错时，如果 `onException()` 处理完正常返回，服务会继续接收其他连接。默认的 `onException()` 会重新抛出异常。
 - **控制并发**　默认每个连接使用独立协程，`setAsyncCallback(false)` 可改为串行处理。
-- **关闭监听**　重写 `onShutDown()` 时记得调用 `parent::onShutDown()`。Unix Socket 路径应由当前服务独占。
+- **关闭监听**　只想停止接收新连接时，调用 `$this->closeSocketServer()`。它不会停止进程或关闭已接收的连接。初始化或接收循环出错后，如果你在 `onException()` 中处理了异常，请自行决定是否关闭监听。重写 `onShutDown()` 时记得调用 `parent::onShutDown()`。Unix Socket 路径应由当前服务独占。
 
 如果需要在绑定前设置 Socket 选项，可以重写 `createSocket()`，调用 `parent::createSocket()` 取得原生 Socket，设置后返回它。要定制接收循环或在每次连接处理前后增加逻辑，参见 [Socket 扩展方法](design.md#socket-lifecycle)和 [Socket 配置示例](design.md#example-g)。
 

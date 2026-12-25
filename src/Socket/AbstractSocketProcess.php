@@ -10,6 +10,7 @@ use Swoole\Coroutine;
 use Swoole\Coroutine\Socket;
 use Throwable;
 
+/** @internal TCP 和 Unix 进程的公共实现，业务请继承 AbstractTcpProcess 或 AbstractUnixProcess。 */
 abstract class AbstractSocketProcess extends AbstractProcess
 {
     private ?Socket $socketServer = null;
@@ -26,6 +27,11 @@ abstract class AbstractSocketProcess extends AbstractProcess
     abstract protected function onAccept(Socket $client): void;
 
     protected function onShutDown(): void
+    {
+        $this->closeSocketServer();
+    }
+
+    protected function closeSocketServer(): void
     {
         $server = $this->socketServer;
         $this->socketServer = null;

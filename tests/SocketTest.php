@@ -18,6 +18,7 @@ use RuntimeException;
 use Swoole\Atomic;
 use Swoole\Coroutine;
 use Swoole\Coroutine\Socket;
+use Swoole\Timer;
 use Throwable;
 
 final class SocketTest extends ProcessTestCase
@@ -220,6 +221,58 @@ final class SocketTest extends ProcessTestCase
             self::assertSame(1, $process->accepted);
             self::assertInstanceOf(ProcessException::class, $caught);
             self::assertSame($process->failure, $phase === 'process' ? $caught : $caught->getPrevious());
+        }
+    }
+
+    public function testHandledFailureLeavesListenerForExplicitCloseWithoutStoppingHeartbeat(): void
+    {
+        $dir = $this->directory();
+        $path = "$dir/service.sock";
+        $closed = new Atomic();
+        $config = (new UnixProcessConfig($path, 'unix'))->setProcessName('local')
+            ->setProcessGroup('socket')->setArg($closed);
+        $server = new class($config) extends AbstractUnixProcess {
+            protected function onListenReady(): void
+            {
+                throw new RuntimeException('initialization failed');
+            }
+
+            protected function onAccept(Socket $client): void
+            {
+                $client->close();
+            }
+
+            protected function onException(Throwable $throwable): void
+            {
+                // 等 invokeRun() 返回后再关闭，验证处理异常不会自动释放监听。
+                Timer::after(1, function (): void {
+                    $listening = $this->getSocketServer() !== null;
+                    $this->closeSocketServer();
+                    if ($listening && $this->getSocketServer() === null) {
+                        $this->getConfig()->getArg()->set(1);
+                    }
+                });
+            }
+        };
+        $registry = (new ProcessRegistry())->addProcess($server);
+        $supervisor = new ProcessSupervisor($registry);
+        try {
+            $supervisor->start();
+            $this->eventually(fn() => $closed->get() === 1);
+            clearstatcache(true, $path);
+            self::assertFileDoesNotExist($path);
+            $last = $registry->getProcessInfo('unix')['lastHeartbeatAt'];
+            $this->eventually(fn() => $registry->getProcessInfo('unix')['lastHeartbeatAt'] > $last);
+            self::assertNull($registry->getProcessInfo('unix')['shutdownAt']);
+            $supervisor->shutdown();
+            $this->eventually(fn() => $supervisor->wait(false));
+            self::assertNotNull($registry->getProcessInfo('unix')['shutdownAt']);
+        } finally {
+            $this->finish($supervisor);
+            if (file_exists($path)) {
+                unlink($path);
+            }
+            rmdir($dir);
         }
     }
 
