@@ -19,6 +19,11 @@ abstract class AbstractUnixProcess extends AbstractSocketProcess
         return parent::getConfig();
     }
 
+    protected function createSocket(): Socket
+    {
+        return new Socket(AF_UNIX, SOCK_STREAM);
+    }
+
     protected function run(mixed $arg): void
     {
         $config = $this->getConfig();
@@ -33,10 +38,10 @@ abstract class AbstractUnixProcess extends AbstractSocketProcess
             }
         }
 
-        $server = new Socket(AF_UNIX, SOCK_STREAM);
+        $server = $this->createSocket();
         if (!$server->bind($path)) {
             throw $this->socketError('bind', $server);
         }
-        $this->listen($server, $config->getBacklog(), $config->isAsyncCallback());
+        $this->listen($server, $config->getBacklog());
     }
 }

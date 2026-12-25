@@ -90,6 +90,8 @@
 
 [四个业务扩展点](design.md#abstract-process)中，普通业务子类只需实现 `run($arg)`。其余为 `onPipeReadable()`、`onShutDown()` 和 `onException()`。
 
+**底层扩展。** 自定义基类可重写 `heartbeatTick($timerId)` 和 `pipeReadable($process)`。扩展周期心跳时应调用 `parent::heartbeatTick($timerId)`，保留上报与代次失配时撤销定时器的行为。首拍仍由进程入口直接完成。只需读取 Pipe 消息时重写 `onPipeReadable()` 即可。子类自行负责重写逻辑及其异常，组件不会补调被跳过的父类方法。
+
 **调用 `run($arg)` 时，基类将控制权交给业务。** 入口返回只结束本次回调，定时器、协程和 Pipe 回调仍可继续运行。组件不据此触发关闭，也不要求业务调用专用等待方法。业务使用 PHP `exit()` 或原生进程退出方法时遵循 Swoole 的实际行为。若抛出异常，按第 3.3 节处理。直接终止进程时不保证执行清理。
 
 业务可以使用同步循环。长时间占用执行线程会延迟心跳、Pipe 和信号回调，开启协程也需要业务让出执行权。组件不另设线程维持心跳，也不保证阻塞期间及时响应停机。
@@ -110,7 +112,11 @@
 
 `TcpProcessConfig` 和 `UnixProcessConfig` 各自直接继承 `ProcessConfig`，独立维护监听参数。TCP 和 Unix 服务都依赖协程，调用方须保持默认的协程设置。组件不拦截 `setEnableCoroutine(false)`，也不自动恢复协程，违规关闭导致的问题由调用方承担。
 
-绑定成功后，进程将 Socket、`backlog` 和 `asyncCallback` 传给共同基类。`asyncCallback` 默认 `true`，每个连接使用独立协程执行 `onAccept()`。设为 `false` 时在监听协程内串行执行。
+TCP 和 Unix 子类可重写 `createSocket()`，返回尚未绑定的原生 Socket。共同基类开放 `acceptLoop($asyncCallback)` 和 `handleConnection($client)`，分别用于定制接收循环和单连接处理。调用相应的父类方法可复用默认实现。
+
+**建立监听与接收连接的顺序。** `parent::run($arg)` 建立监听并调用 `onListenReady()` 后返回。子类写在它后面的代码先于第一次 `accept()` 执行。只有整个 `run()` 正常返回且监听仍存在，Socket 基类才进入接收循环。初始化抛错时，即使异常钩子正常返回也不进入循环。
+
+`asyncCallback` 只决定连接的执行方式。默认 `true`，每个连接使用独立协程执行 `onAccept()`。设为 `false` 时在监听协程内串行执行。
 
 - 两类服务的 `backlog` 默认 2048。TCP 使用 IP 字面地址，`host` 含冒号时选择 `AF_INET6`，否则选择 `AF_INET`。组件不解析域名，不额外检查地址、端口、路径或 backlog 的合理性。配置按原值传递，底层自行解释参数。原生操作明确失败时报告错误。
 - `accept()` 遇到中断、暂时不可读、连接中止或超时可继续接收。文件描述符、缓冲区或内存耗尽时结束接收循环，异常交给 `onException()`，组件不延迟重试。
@@ -126,7 +132,7 @@
 
 ### 3.3 原始异常与进程身份
 
-**组件在每个独立入口对本次捕获的异常分发一次。** `onListenReady()` 和串行 `onAccept()` 的未捕获异常沿调用栈传播至 `run()` 外层。此时监听流程已经中断，即使 `onException()` 正常返回，组件也不会恢复监听或主动停机。并发 `onAccept()` 的异常由连接协程入口处理。业务吞掉异常后的资源处理与服务状态由业务负责。
+**组件在每个独立入口对本次捕获的异常分发一次。** `onListenReady()` 属于 `run()` 初始化阶段。串行和并发的 `onAccept()` 共用独立的连接处理入口。`onException()` 正常返回时结束本次连接回调，监听仍有效就继续接收。钩子重抛时按下述规则传播，异常不会再经过 `run()` 的分发逻辑。已交付的客户端由业务负责关闭。
 
 **首次分发不按异常类型过滤。** 自定义子进程在业务回调中捕获的原始 `Throwable`，包括业务主动抛出的 `ProcessException`，都先交给 `onException(Throwable $throwable): void`。钩子默认重抛，正常返回表示已处理。业务可在 `onAccept()` 内自行隔离单连接错误。未处理的协程异常可能影响整个进程。
 

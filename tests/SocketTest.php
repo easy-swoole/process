@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace EasySwoole\Process\Tests;
 
+use EasySwoole\Process\Exception\ProcessException;
 use EasySwoole\Process\ProcessRegistry;
 use EasySwoole\Process\ProcessSupervisor;
 use EasySwoole\Process\Socket\AbstractSocketProcess;
@@ -28,8 +29,9 @@ final class SocketTest extends ProcessTestCase
     public function testAcceptRetriesTransientErrorsButReportsResourceFailure(int $error): void
     {
         $reported = new Atomic();
-        $process = new class($this->config('accept')->setArg([$error, $reported])) extends AbstractSocketProcess {
-            protected function run(mixed $arg): void
+        $config = (new TcpProcessConfig('127.0.0.1', 0))->setArg([$error, $reported]);
+        $process = new class($config) extends AbstractTcpProcess {
+            protected function createSocket(): Socket
             {
                 $server = new class(AF_INET, SOCK_STREAM) extends Socket {
                     public array $errors;
@@ -40,9 +42,9 @@ final class SocketTest extends ProcessTestCase
                         return false;
                     }
                 };
-                $server->errors = [SOCKET_EINTR, SOCKET_EAGAIN, SOCKET_ECONNABORTED, SOCKET_ETIMEDOUT, $arg[0]];
-                $server->bind('127.0.0.1', 0);
-                $this->listen($server, 16, false);
+                $error = $this->getConfig()->getArg()[0];
+                $server->errors = [SOCKET_EINTR, SOCKET_EAGAIN, SOCKET_ECONNABORTED, SOCKET_ETIMEDOUT, $error];
+                return $server;
             }
 
             protected function onAccept(Socket $client): void
@@ -73,6 +75,13 @@ final class SocketTest extends ProcessTestCase
             }
             $server = new class($config) extends AbstractTcpProcess {
                 private int $listener;
+                private bool $initialized = false;
+
+                protected function run(mixed $arg): void
+                {
+                    parent::run($arg);
+                    $this->initialized = true;
+                }
 
                 public function socket(): ?Socket
                 {
@@ -93,10 +102,10 @@ final class SocketTest extends ProcessTestCase
                 {
                     $client->send(Coroutine::getCid() === $this->listener ? 'serial' : 'async');
                     $client->close();
-                    if ($this->getConfig()->isAsyncCallback()) {
-                        Coroutine::sleep(0.001);
-                        throw new RuntimeException('accept');
+                    if (!$this->initialized) {
+                        throw new LogicException('Accepted before run() returned.');
                     }
+                    throw new RuntimeException('accept');
                 }
 
                 protected function onException(Throwable $throwable): void
@@ -119,11 +128,10 @@ final class SocketTest extends ProcessTestCase
                     $response = $this->receive("tcp://$address:" . $port->get());
                     self::assertSame($config->isAsyncCallback() ? 'async' : 'serial', $response);
                 }
-                $expected = $config->isAsyncCallback() ? 2 : 0;
-                $this->eventually(fn() => $errors->get() === $expected);
+                $this->eventually(fn() => $errors->get() === 2);
                 $s->shutdown();
                 $this->eventually(fn() => $s->wait(false));
-                self::assertSame($expected, $errors->get());
+                self::assertSame(2, $errors->get());
                 self::assertSame(0, $config->getPort());
                 self::assertNotNull($s->getRegistry()->getProcessInfo('tcp')['shutdownAt']);
             } finally {
@@ -132,64 +140,86 @@ final class SocketTest extends ProcessTestCase
         }
     }
 
-    public function testSynchronousSocketFailureReachesHookOnlyAfterRunUnwinds(): void
+    #[TestWith(['ready'])]
+    #[TestWith(['after'])]
+    #[TestWith(['accept'])]
+    #[TestWith(['process'])]
+    public function testSocketFailureIsDispatchedOnceAtItsOwnBoundary(string $phase): void
     {
-        foreach (['ready', 'accept'] as $phase) {
-            $port = new Atomic();
-            $calls = new Atomic();
-            $config = (new TcpProcessConfig('127.0.0.1', 0, 'tcp'))->setProcessName('sync')
-                ->setProcessGroup('socket')->setAsyncCallback(false)->setArg([$phase, $port, $calls]);
-            $server = new class($config) extends AbstractTcpProcess {
-                private bool $leftRun = false;
-                private Throwable $failure;
+        $config = (new TcpProcessConfig('127.0.0.1', 0))->setAsyncCallback(false)->setArg($phase);
+        $process = new class($config) extends AbstractTcpProcess {
+            public int $calls = 0;
+            public int $accepted = 0;
+            public Throwable $failure;
 
-                protected function run(mixed $arg): void
-                {
-                    $this->failure = new RuntimeException($arg[0]);
-                    try {
-                        parent::run($arg);
-                    } finally {
-                        $this->leftRun = true;
-                    }
+            public function execute(): bool
+            {
+                return $this->invokeRun();
+            }
+
+            protected function run(mixed $arg): void
+            {
+                $this->failure = new RuntimeException($arg);
+                if ($arg === 'process') {
+                    $this->failure = new ProcessException($this, $this->failure);
                 }
-
-                protected function onListenReady(): void
-                {
-                    [$phase, $port] = $this->getConfig()->getArg();
-                    if ($phase === 'ready') {
-                        throw $this->failure;
-                    }
-                    $port->set($this->getSocketServer()->getsockname()['port']);
-                }
-
-                protected function onAccept(Socket $client): void
-                {
-                    $client->close();
+                parent::run($arg);
+                if ($arg === 'after') {
                     throw $this->failure;
                 }
-
-                protected function onException(Throwable $throwable): void
-                {
-                    $calls = $this->getConfig()->getArg()[2];
-                    $calls->add($this->leftRun && $throwable === $this->failure ? 1 : 100);
-                }
-            };
-            $s = new ProcessSupervisor((new ProcessRegistry())->addProcess($server));
-            $s->start();
-            try {
-                if ($phase === 'accept') {
-                    $this->eventually(fn() => $port->get() > 0);
-                    $this->receive('tcp://127.0.0.1:' . $port->get());
-                }
-                $this->eventually(fn() => $calls->get() > 0);
-                self::assertSame(1, $calls->get(), $phase);
-                self::assertFalse($s->wait(false));
-                $s->shutdown();
-                $this->eventually(fn() => $s->wait(false));
-                self::assertSame(1, $calls->get());
-            } finally {
-                $this->finish($s);
             }
+
+            protected function createSocket(): Socket
+            {
+                return new class(AF_INET, SOCK_STREAM) extends Socket {
+                    public function accept(float $timeout = 0): Socket|false
+                    {
+                        return new Socket(AF_INET, SOCK_STREAM);
+                    }
+                };
+            }
+
+            protected function onListenReady(): void
+            {
+                if ($this->getConfig()->getArg() === 'ready') {
+                    throw $this->failure;
+                }
+            }
+
+            protected function onAccept(Socket $client): void
+            {
+                ++$this->accepted;
+                $client->close();
+                throw $this->failure;
+            }
+
+            protected function onException(Throwable $throwable): void
+            {
+                ++$this->calls;
+                if ($this->accepted > 0) {
+                    throw $throwable;
+                }
+            }
+        };
+
+        $caught = null;
+        $result = null;
+        Coroutine\run(function () use ($process, &$caught, &$result): void {
+            try {
+                $result = $process->execute();
+            } catch (Throwable $error) {
+                $caught = $error;
+            }
+        });
+        self::assertSame(1, $process->calls);
+        if ($phase === 'ready' || $phase === 'after') {
+            self::assertNull($caught);
+            self::assertFalse($result);
+            self::assertSame(0, $process->accepted);
+        } else {
+            self::assertSame(1, $process->accepted);
+            self::assertInstanceOf(ProcessException::class, $caught);
+            self::assertSame($process->failure, $phase === 'process' ? $caught : $caught->getPrevious());
         }
     }
 
@@ -260,6 +290,13 @@ final class SocketTest extends ProcessTestCase
             ->setProcessGroup('socket')->setArg($ready)->setAsyncCallback($asyncCallback);
         $server = new class($config) extends AbstractUnixProcess {
             private int $listener;
+            private string $steps = '';
+
+            protected function createSocket(): Socket
+            {
+                $this->steps .= 'create ';
+                return parent::createSocket();
+            }
 
             protected function onListenReady(): void
             {
@@ -267,9 +304,21 @@ final class SocketTest extends ProcessTestCase
                 $this->getConfig()->getArg()->add();
             }
 
+            protected function acceptLoop(bool $asyncCallback): void
+            {
+                $this->steps .= 'loop ';
+                parent::acceptLoop($asyncCallback);
+            }
+
+            protected function handleConnection(Socket $client): void
+            {
+                $this->steps .= 'handle ';
+                parent::handleConnection($client);
+            }
+
             protected function onAccept(Socket $client): void
             {
-                $client->send(Coroutine::getCid() === $this->listener ? 'serial' : 'async');
+                $client->send($this->steps . (Coroutine::getCid() === $this->listener ? 'serial' : 'async'));
                 $client->close();
             }
         };
@@ -283,7 +332,8 @@ final class SocketTest extends ProcessTestCase
             self::assertSame('socket', filetype($path));
             $s->startProcess('unix');
             $this->eventually(fn() => $ready->get() === 2);
-            self::assertSame($asyncCallback ? 'async' : 'serial', $this->receive("unix://$path"));
+            $mode = $asyncCallback ? 'async' : 'serial';
+            self::assertSame("create loop handle $mode", $this->receive("unix://$path"));
             $s->shutdown();
             $this->eventually(fn() => $s->wait(false));
             clearstatcache(true, $path);

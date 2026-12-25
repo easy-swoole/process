@@ -130,17 +130,25 @@ abstract class AbstractProcess
             return;
         }
 
-        try {
-            $this->run($this->config->getArg());
-        } catch (Throwable $error) {
-            $this->dispatchException($error);
-        }
+        $this->invokeRun();
         if (!$this->config->isEnableCoroutine()) {
             Event::wait();
         }
     }
 
-    private function heartbeatTick(int $timerId): void
+    /** @internal Returns whether run() completed normally. */
+    protected function invokeRun(): bool
+    {
+        try {
+            $this->run($this->config->getArg());
+            return true;
+        } catch (Throwable $error) {
+            $this->dispatchException($error);
+            return false;
+        }
+    }
+
+    protected function heartbeatTick(int $timerId): void
     {
         try {
             if (!$this->reporter->heartBeat()) {
@@ -152,7 +160,7 @@ abstract class AbstractProcess
         }
     }
 
-    private function pipeReadable(Process $process): void
+    protected function pipeReadable(Process $process): void
     {
         try {
             $this->onPipeReadable($process);

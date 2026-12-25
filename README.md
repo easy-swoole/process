@@ -907,11 +907,12 @@ $config->setPipeType(\EasySwoole\Process\PipeType::DGRAM)
 
 这些类位于 `EasySwoole\Process\Socket`。设置名称和分组后，注册、挂载与普通进程相同。
 
-- **处理连接**　基类提供监听循环。实现 `onAccept()` 处理连接，并负责关闭客户端。
+- **启动监听**　通常只需实现 `onAccept()`。如果重写 `run($arg)`，记得调用 `parent::run($arg)`。它在建立监听并执行 `onListenReady()` 后返回。等你的 `run()` 正常返回，组件才开始接收连接。不要在里面等待第一条连接。
+- **处理连接**　业务负责关闭客户端。`onAccept()` 抛错时，如果 `onException()` 处理完正常返回，服务会继续接收其他连接。默认的 `onException()` 会重新抛出异常。
 - **控制并发**　默认每个连接使用独立协程，`setAsyncCallback(false)` 可改为串行处理。
 - **关闭监听**　重写 `onShutDown()` 时记得调用 `parent::onShutDown()`。Unix Socket 路径应由当前服务独占。
 
-参见 [Socket 配置示例](design.md#example-g)和[监听与连接处理](design.md#socket-lifecycle)。
+如果需要在绑定前设置 Socket 选项，可以重写 `createSocket()`，调用 `parent::createSocket()` 取得原生 Socket，设置后返回它。要定制接收循环或在每次连接处理前后增加逻辑，参见 [Socket 扩展方法](design.md#socket-lifecycle)和 [Socket 配置示例](design.md#example-g)。
 
 <a id="faq"></a>
 

@@ -295,6 +295,51 @@ final class LifecycleTest extends ProcessTestCase
         }
     }
 
+    public function testSubclassCanExtendPipeAndHeartbeatCallbacks(): void
+    {
+        $ticks = new Atomic();
+        $pipeCalls = new Atomic();
+        $received = new Atomic();
+        $config = $this->config('extended')->setArg([$ticks, $pipeCalls, $received])
+            ->setPipeType(PipeType::DGRAM)->setEnablePipeEvent(true);
+        $process = new class($config) extends AbstractProcess {
+            protected function run(mixed $arg): void
+            {
+            }
+
+            protected function heartbeatTick(int $timerId): void
+            {
+                parent::heartbeatTick($timerId);
+                $this->getConfig()->getArg()[0]->add();
+            }
+
+            protected function pipeReadable(Process $process): void
+            {
+                parent::pipeReadable($process);
+                $this->getConfig()->getArg()[1]->add();
+            }
+
+            protected function onPipeReadable(Process $process): void
+            {
+                if ($process->read() === 'ping') {
+                    $this->getConfig()->getArg()[2]->add();
+                }
+            }
+        };
+        $registry = (new ProcessRegistry())->addProcess($process);
+        $supervisor = new ProcessSupervisor($registry);
+        $supervisor->start();
+        try {
+            $pipe = $process->getSwooleProcess();
+            self::assertSame(4, $pipe->write('ping'));
+            $this->eventually(fn() => $pipeCalls->get() === 1 && $ticks->get() > 0);
+            self::assertSame(1, $received->get());
+            self::assertNotNull($registry->getProcessInfo('extended')['lastHeartbeatDelayMs']);
+        } finally {
+            $this->finish($supervisor);
+        }
+    }
+
     public function testBusinessCanThrowTheSameExceptionInTwoIndependentCallbacks(): void
     {
         $calls = new Atomic();

@@ -32,43 +32,66 @@ abstract class AbstractSocketProcess extends AbstractProcess
         $server?->close();
     }
 
-    protected function listen(Socket $server, int $backlog, bool $asyncCallback): void
+    protected function listen(Socket $server, int $backlog): void
     {
         if (!$server->listen($backlog)) {
             throw $this->socketError('listen', $server);
         }
         $this->socketServer = $server;
         $this->onListenReady();
+    }
 
-        while ($this->socketServer !== null) {
-            $client = $server->accept();
-            if ($client === false) {
-                if ($this->socketServer === null) {
-                    return;
+    /** @internal */
+    final protected function invokeRun(): bool
+    {
+        if (!parent::invokeRun()) {
+            return false;
+        }
+        if ($this->socketServer !== null) {
+            /** @var TcpProcessConfig|UnixProcessConfig $config */
+            $config = $this->getConfig();
+            $this->acceptLoop($config->isAsyncCallback());
+        }
+        return true;
+    }
+
+    protected function acceptLoop(bool $asyncCallback): void
+    {
+        while (($server = $this->socketServer) !== null) {
+            try {
+                $client = $server->accept();
+                if ($client === false) {
+                    if ($this->socketServer === null) {
+                        return;
+                    }
+                    switch ($server->errCode) {
+                        case SOCKET_EINTR:
+                        case SOCKET_EAGAIN:
+                        case SOCKET_ECONNABORTED:
+                        case SOCKET_ETIMEDOUT:
+                            continue 2;
+                        default:
+                            throw $this->socketError('accept', $server);
+                    }
                 }
-                switch ($server->errCode) {
-                    case SOCKET_EINTR:
-                    case SOCKET_EAGAIN:
-                    case SOCKET_ECONNABORTED:
-                    case SOCKET_ETIMEDOUT:
-                        continue 2;
-                    default:
-                        throw $this->socketError('accept', $server);
+                if ($asyncCallback && Coroutine::create($this->handleConnection(...), $client) === false) {
+                    throw new RuntimeException('Failed to create a connection coroutine.');
                 }
+            } catch (Throwable $error) {
+                $this->dispatchException($error);
+                return;
             }
 
+            // 串行连接也有自己的异常入口，避免上面的 catch 再次分发钩子重抛的异常。
             if (!$asyncCallback) {
-                $this->onAccept($client);
-            } elseif (Coroutine::create($this->acceptInCoroutine(...), $client) === false) {
-                throw new RuntimeException('Failed to create a connection coroutine.');
+                $this->handleConnection($client);
             }
             // 避免监听协程在等待下一次 accept() 时仍持有上一连接的引用。
             unset($client);
         }
     }
 
-    // 只有独立连接协程需要在这里捕获异常，串行回调的异常会传播至 run() 外层。
-    private function acceptInCoroutine(Socket $client): void
+    protected function handleConnection(Socket $client): void
     {
         try {
             $this->onAccept($client);

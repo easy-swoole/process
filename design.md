@@ -81,7 +81,7 @@
 
 1. 父进程准备配置、共享资源及原生句柄。连接、客户端和监听 Socket 在子进程内建立。
 2. 进入自定义进程原生回调时，若已关联 Registry，先调用一次 `memory_reset_peak_usage()`，再调用 `registerProcess($this)` 登记。取得 Reporter 后立即同步调用一次 `heartBeat()`。返回 `true` 才按 `ProcessReporter::HEARTBEAT_INTERVAL_MS` 创建 100 ms 周期 Timer，返回 `false` 只跳过 Timer，继续第 3 步。
-3. 安装 SIGTERM 处理器和 PHP 退出兜底，按配置安装 Pipe 监听并设置进程标题。入口准备正常完成后直接调用 `run($arg)`。配置 Getter 按约定同步返回。`$cleaned` 仅用于防止 `cleanup()` 重复执行。
+3. 安装 SIGTERM 处理器和 PHP 退出兜底，按配置安装 Pipe 监听并设置进程标题。入口准备正常完成后通过 `invokeRun()` 调用一次 `run($arg)`。配置 Getter 按约定同步返回。`$cleaned` 仅用于防止 `cleanup()` 重复执行。
 4. `run()` 可以同步执行、创建协程、注册事件或直接返回。不要在入口返回时无条件清理。协程模式由 Swoole 驱动事件循环，非协程模式由基类在 `run()` 返回后驱动。组件不修改宿主全局 `wait_signal` 选项。
 
 **调度边界。** 信号处理器生效前进程被终止，按意外退出处理，不保证关闭通知。处理器生效后仍需获得调度机会。同步阻塞、忙循环或协程长期不让出执行权，都可能推迟心跳、Pipe 和信号回调。业务自行选择执行方式，组件不另开线程或进程代为调度。
@@ -161,7 +161,7 @@
 | 入口准备，包括重置内存峰值、登记、首拍、创建 Timer、安装信号或 Pipe 监听 | 中止后续准备，进入 `cleanup()`，不调用 `run()`。不强制非零退出码 |
 | `run()`、`onPipeReadable()` | 结束本次调用，不自动重试或停机。业务自行处理只剩心跳的情况 |
 | `onListenReady()` | 异常已传出 `run()`，不会进入接收循环 |
-| 串行 `onAccept()` | 异常已传出 `run()`，接收循环已经结束。要继续接收连接，业务应在回调内处理异常 |
+| 串行 `onAccept()` | 结束本次连接回调，监听仍有效时继续接收下一条连接 |
 | 并发 `onAccept()` | 结束当前连接协程。已交付的连接由业务释放 |
 | 周期心跳 | 结束本次采样，不把异常转换成 `false`，不补登记或追加重试 |
 | SIGTERM、停报或 `onShutDown()` 中的清理操作 | 按第 3.2 节继续必要的清理，不重做失败操作 |
@@ -175,7 +175,7 @@
 
 组件不保存已经通知过的异常对象。业务自行捕获、转发或重抛同一对象，可能让它在不同入口分别触发通知。例如 `run()` 抛出一个异常，钩子处理后返回，稍后的 `onPipeReadable()` 又抛出同一对象，钩子会收到两次通知。业务自行处理这种重复通知，改抛其他异常时自行保留原链。
 
-例如，串行 `onAccept()` 抛出 `RedisException`，业务未捕获时，异常传出监听循环和 `run()`，由 `enter()` 交给 `onException()`。钩子重抛原对象时，组件只包装一次。若业务起初就抛出 `ProcessException`，同样通知一次，默认重抛后没有新包装。清理时独立发生的新故障另行分发。
+例如，串行 `onAccept()` 抛出 `RedisException`，`handleConnection()` 将它交给 `onException()`。钩子正常返回时继续接收下一条连接。钩子重抛原对象时，组件只包装一次，直接向外传播。若业务起初就抛出 `ProcessException`，同样通知一次，默认重抛后没有新包装。清理时独立发生的新故障另行分发。
 
 **宿主自行处理的范围。** 业务自行创建的 Timer、协程及原生 Worker 事件由创建方处理。Reporter 和 ProcessTable 直接传递底层异常，不调用业务钩子，不包装 `ProcessException`。组件不全局拦截异常，也不收集多重异常。
 
@@ -234,7 +234,7 @@ src/
 | 宿主 Worker 事件处理器 | `ProcessReporter`、`Swoole\Timer` | 宿主登记后自行调度心跳，退出时清理自己的 Timer |
 | Bridge 与 CLI | `ProcessRegistry` 返回的进程运行信息 | 查询端接收核验后的数据，不持有可写共享表或进程句柄 |
 | `AbstractTcpProcess`、`AbstractUnixProcess` | `AbstractSocketProcess`、各自的配置、`Swoole\Coroutine\Socket` | 各自实现 `run()`，创建并绑定 Socket，向父类传递监听参数 |
-| `AbstractSocketProcess` | `AbstractProcess`、已绑定的 Socket、`backlog`、`asyncCallback` | 统一监听、分发连接和关闭监听。监听循环不读取具体配置对象 |
+| `AbstractSocketProcess` | `AbstractProcess`、已绑定的 Socket、`backlog`、TCP 或 Unix 配置 | 统一监听、分发连接和关闭监听。进入循环前读取一次 `asyncCallback` |
 
 `Task`、`Crontab`、`Rpc`、`FastCache`、`Bridge` 及框架单例均属于接入方。进程包不依赖它们。示例中的 `Throwable` 指 PHP 的 `\Throwable`，`Socket` 指 `Swoole\Coroutine\Socket`。
 
@@ -294,7 +294,7 @@ Pipe 校验失败不创建句柄、不调整配置、不绑定对象，也不占
 
 ### 4.3 AbstractProcess
 
-`AbstractProcess` 提供四个业务扩展点。子类只需实现 `run($arg)`。登记、信号处理、事件安装和重复关闭保护由基类内部负责。
+`AbstractProcess` 提供四个业务回调和两个底层扩展方法。普通子类只需实现 `run($arg)`。登记、信号处理、事件安装和重复关闭保护由基类内部负责。
 
 ```text
 abstract AbstractProcess
@@ -307,8 +307,12 @@ abstract AbstractProcess
   protected onShutDown(): void
   protected onException(Throwable $throwable): void
 
+  protected heartbeatTick(int $timerId): void
+  protected pipeReadable(Swoole\Process $process): void
+
   private validatePipeConfig(): void
   @internal final public bindRegistry(ProcessRegistry $registry): void
+  @internal protected invokeRun(): bool
   @internal final protected dispatchException(Throwable $throwable): void
 ```
 
@@ -320,8 +324,9 @@ abstract AbstractProcess
 | `onException($throwable)` | 每个独立入口对本次捕获的原始异常通知一次 | 正常返回表示已处理。默认重抛，组件按类型决定是否包装。见第 3.3 节 |
 
 - `enter()` 按第 2 节顺序完成登记、立即采样、创建心跳 Timer、安装回调并进入业务。脱离 Registry 时跳过登记和心跳。
-- `heartbeatTick()` 只处理周期心跳。采样抛错时交给 `dispatchException()`，首拍异常仍由 `enter()` 按入口准备失败处理。
-- `pipeReadable()` 将 Swoole 传入的进程对象交给业务钩子 `onPipeReadable()`，钩子抛出的异常交给 `dispatchException()`。
+- `invokeRun()` 调用 `run()`。正常返回时结果为 `true`，抛错且 `onException()` 处理后返回 `false`，钩子重抛时继续向外传播。该结果仅供 Socket 子类决定是否进入接收循环，不记录就绪状态。普通进程沿用原有事件循环规则。
+- `heartbeatTick()` 只处理周期心跳。扩展时应调用 `parent::heartbeatTick($timerId)`，沿用默认采样、失配时撤销 Timer 和异常分发。首拍由 `enter()` 直接执行。
+- `pipeReadable()` 是 Pipe 事件入口。子类可在 `parent::pipeReadable($process)` 前后增加逻辑。父类调用 `onPipeReadable()` 并分发该钩子的异常。两个底层扩展方法中自行添加的逻辑抛错时，由子类处理。
 - `cleanup()` 按第 3 节停止组件事件、通知 Reporter 和业务，并释放基类资源。它可以在 `run()` 仍在执行时被调用。防重入标记为私有，业务自行维护其停机状态。[示例 B](#example-b) 展示消费者的停机过程。
 
 **停报只影响心跳。** 首拍返回 `false` 时跳过 Timer，照常安装其他回调并调用 `run()`。周期心跳返回 `false` 时撤销自己的 Timer 并清空本地 ID。两种情况都不调用 `cleanup()`，不影响 Pipe、Socket 或业务协程。真正关闭时跳过已撤销的 Timer，其他清理照常执行。
@@ -619,7 +624,10 @@ TcpProcessConfig extends ProcessConfig
   public isAsyncCallback(): bool
 
 abstract AbstractSocketProcess extends AbstractProcess
-  protected listen(Socket $server, int $backlog, bool $asyncCallback): void
+  @internal final protected invokeRun(): bool
+  protected listen(Socket $server, int $backlog): void
+  protected acceptLoop(bool $asyncCallback): void
+  protected handleConnection(Socket $client): void
   protected getSocketServer(): ?Socket
   protected onListenReady(): void
   protected abstract onAccept(Socket $client): void
@@ -629,11 +637,13 @@ abstract AbstractSocketProcess extends AbstractProcess
 abstract AbstractUnixProcess extends AbstractSocketProcess
   public __construct(UnixProcessConfig $config)
   public getConfig(): UnixProcessConfig
+  protected createSocket(): Socket
   protected run(mixed $arg): void
 
 abstract AbstractTcpProcess extends AbstractSocketProcess
   public __construct(TcpProcessConfig $config)
   public getConfig(): TcpProcessConfig
+  protected createSocket(): Socket
   protected run(mixed $arg): void
 ```
 
@@ -1395,16 +1405,18 @@ Supervisor 不检查 SAPI、协程上下文或异步线程状态。违反原生�
 
 ### 9.1 监听、分发与业务扩展
 
-`AbstractUnixProcess` 和 `AbstractTcpProcess` 分别接收专用配置，在各自的 `run()` 中创建并绑定 Socket。绑定成功后，调用 `$this->listen($server, $config->getBacklog(), $config->isAsyncCallback())`。`AbstractSocketProcess` 按传入的参数启动监听并分发连接，整个监听循环沿用启动时的分发方式。
+`AbstractUnixProcess` 和 `AbstractTcpProcess` 分别接收专用配置，在各自的 `run()` 中创建并绑定 Socket。绑定成功后，调用 `$this->listen($server, $config->getBacklog())` 建立监听并触发 `onListenReady()`。`parent::run($arg)` 至此返回，子类可继续执行初始化代码。
 
 两者均要求协程环境。业务实现 `onAccept(Socket $client)`，可覆盖 `onListenReady()`。服务基类的 `run()` 可以重写，业务如需内置监听循环，自行决定何时调用 `parent::run($arg)`。遗漏父类调用，组件不会自动补启动。
 
-- 在子进程内绑定并监听，成功后调用 `onListenReady()`。业务可通过 `getSocketServer()` 访问原生监听 Socket。`onAccept()` 收到的是单个客户端连接。
-- `asyncCallback` 默认为 `true`，每个连接在独立协程执行。设为 `false` 时在监听协程串行处理。已交付的客户端由业务负责关闭。需要隔离连接异常时由业务在 `onAccept()` 内处理，协程中未捕获的异常可能导致进程退出。
-- `accept()` 返回 `false` 时，若监听已由组件关闭则正常结束。`EINTR`、`EAGAIN`、`ECONNABORTED` 和 `ETIMEDOUT` 继续接收。其他错误（包括 `EMFILE`、`ENFILE`、`ENOBUFS`、`ENOMEM`）立即抛出带原错误码的 `RuntimeException`，由 `run()` 外层交给 `onException()`。业务吞掉异常后，心跳可能继续，接收循环不会自动恢复。
-- `Coroutine::create()` 抛出的异常原样向上传播，返回 `false` 时抛出 `RuntimeException`。分发失败时组件不主动关闭客户端或监听 Socket，不重试、不降级。异常传播至进程入口时按第 3.3 节处理。业务吞掉异常后自行负责监听和进程的后续处理。
+- 两个具体基类的 `createSocket()` 返回未绑定的 Socket。TCP 的默认实现选择地址族并按配置设置 `SO_REUSEPORT`，Unix 创建 `AF_UNIX` 流式 Socket。需要追加选项时，先调用 `parent::createSocket()`，设置完成后返回该对象。后续绑定和监听仍由 `run()` 完成。
+- 子类可重写 `acceptLoop(bool $asyncCallback)` 定制接收循环，也可只重写 `handleConnection(Socket $client)` 包裹一次连接处理。复用默认流程时调用同名父类方法，避免再次对父类抛出的异常调用 `onException()`。自行替换循环时，由子类处理停机、连接分发与异常。
+- `AbstractSocketProcess::invokeRun()` 先调用 `parent::invokeRun()`。只有整个 `run()` 正常返回且监听引用仍存在，才读取一次 `asyncCallback` 并进入 `acceptLoop()`。`onListenReady()` 或后续初始化抛错时跳过循环。业务可通过 `getSocketServer()` 访问原生监听 Socket。
+- `asyncCallback` 默认为 `true`，每个连接在独立协程执行。设为 `false` 时在监听协程串行处理。已交付的客户端由业务负责关闭。串行与并发共用 `handleConnection()`。`onAccept()` 抛错后，`onException()` 正常返回只结束本次回调。未处理的异常可能导致进程退出。
+- `accept()` 返回 `false` 时，若监听已由组件关闭则正常结束。`EINTR`、`EAGAIN`、`ECONNABORTED` 和 `ETIMEDOUT` 继续接收。其他错误（包括 `EMFILE`、`ENFILE`、`ENOBUFS`、`ENOMEM`）立即抛出带原错误码的 `RuntimeException`，由 `acceptLoop()` 交给 `onException()`。业务吞掉异常后，心跳可能继续，接收循环不会自动恢复。
+- `Coroutine::create()` 抛出的异常原样向上传播，返回 `false` 时抛出 `RuntimeException`。分发失败时组件不主动关闭客户端或监听 Socket，不重试、不降级。`acceptLoop()` 将创建失败交给 `onException()`，钩子正常返回时也结束接收循环。业务吞掉异常后自行负责监听和进程的后续处理。
 - 两类服务的 `backlog` 均默认 2048。调用者负责参数合理性，组件不额外校验地址、端口、路径长度和 backlog 范围。设置选项、绑定或监听失败时报告错误，不更改参数重试。
-- `onListenReady()` 和串行 `onAccept()` 直接在监听协程中调用。异常传出 `run()` 后，按[统一异常流程](#process-errors)处理。即使业务在 `onException()` 中吞掉异常，组件也不恢复监听、不主动关闭监听或终止进程，后续处置由业务负责。并发连接的异常在各自的协程入口分发。主动关闭监听唤醒 `accept()` 属于正常收尾。
+- `acceptLoop()` 只捕获接收连接和创建协程的异常。串行 `handleConnection()` 在该捕获范围外执行，此时父类的 `invokeRun()` 也已返回。钩子重抛时按[统一异常流程](#process-errors)直接传播。初始化或接收循环失败后，业务若处理异常并继续运行，仍需自行处置监听资源。
 
 ### 9.2 TCP 地址族、端口复用与动态端口
 
@@ -1472,7 +1484,7 @@ Supervisor 不检查 SAPI、协程上下文或异步线程状态。违反原生�
 | 采样基线与空值 | 首拍延迟在表内为 `-1`，查询为 `null`。准时的下一拍延迟为 `0`，最大值也为 `0` 并记录发生时间。两拍相隔 10 秒时延迟为 9900 ms，恢复后最大值保留 |
 | 底层故障 | 登记、心跳、关闭或查询失败时异常可见，无自动补登记和重试。模拟宿主自行捕获写入异常后再次采样，验证采用上次实际回调的本地基线 |
 | 入口准备失败 | 登记前失败不新增行，登记后失败保留代次。钩子返回或重抛都不执行 `run()`，都进入清理并通知一次。钩子返回时不人为强制退出码 |
-| 业务异常 | 同步 Socket 异常传出 `run()` 后才通知钩子，吞掉异常不恢复接收循环。并发连接协程和 Pipe 回调分别在入口通知。每个入口对本次捕获通知一次。业务在另一个入口重抛同一对象时仍通知，钩子重抛普通异常只包装一次，`previous` 为钩子抛出的对象 |
+| 业务异常 | 验证 `onListenReady()` 和后续初始化抛错时不进入接收循环。串行与并发 `onAccept()` 抛错且钩子处理后，下一条连接仍能得到响应。每个入口对本次捕获通知一次。业务在另一个入口重抛同一对象时仍通知，钩子重抛普通异常只包装一次，`previous` 为钩子抛出的对象 |
 | 主动抛出进程异常 | 业务直接抛出 `ProcessException` 也由当前入口交付钩子一次。钩子重抛同一对象或改抛另一个 `ProcessException` 时，外层拿到钩子抛出的原对象，不递归、不重复包装 |
 | 主动退出 | 区分入口返回、PHP `exit()` 及原生直接终止。捕获到异常则走一次分发，直接终止不要求关闭钩子执行 |
 | 异常定位与清理 | 仅自定义子进程的钩子外层创建进程异常。核对类名、ID、名称、分组、当前 PID、异常链和消息。只设名称、只设分组或两项都为空时仍保留所有标签。匿名进程和匿名异常的类型显示不引入 NUL，保留原始类名和异常对象。验证整数 `41` 和字符串 `"HY000"`、`"00042"` 的值与类型均保持不变。清理抛错仍给关闭钩子执行机会 |
