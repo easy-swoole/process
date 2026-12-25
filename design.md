@@ -14,8 +14,10 @@
     │
     └── 选择运行方，预检通过后由运行入口调用一次 closeRegistration()
         ├── Server 托管    $registry->attachToServer($server) → $server->start()
-        └── 独立监管       new ProcessSupervisor($registry) → 专用父进程启动和回收
-                           回收后调用已注册的 onProcessExit → 业务决定是否再启动
+        └── 独立监管       new ProcessSupervisor($registry)
+                           ├── run()           整体启动并阻塞回收
+                           └── start()         宿主自行调用 wait() 或 wait(false)
+                               两种方式均在父进程回收后执行 onProcessExit（若已设置）
 
 登记    AbstractProcess → Registry::registerProcess($process) ┐
         原生 Worker     → Registry::registerCurrent(...)     ┴→ ProcessTable::register() → 代次
@@ -31,14 +33,14 @@
 | --- | --- | --- |
 | 自定义进程定义 | 按 `processId` 索引的本地 PHP 集合 | 父进程查重、取得进程对象、统一挂载或独立启动 |
 | 当前代运行记录 | fork 前创建的一张 `Swoole\Table` | 按 Key 读取登记身份、本代采样和关闭通知 |
-| 监管状态 | 仅在独立运行的父进程内，由 `ProcessSupervisor` 维护 | 按 Key 和 PID 关联本地句柄与尚未回收的子进程，记录停止、重启或关闭意图 |
+| 监管状态 | 仅在独立运行的父进程内，由 `ProcessSupervisor` 维护 | 记录监管父进程 PID、Key 与未回收 PID 的对应关系、单进程管理意图和整体关闭标记 |
 
 **单例由主框架提供。** 组件中的 `EasySwoole\Process\ProcessRegistry` 可以直接构造，不依赖主框架，也不主动查找全局对象。不同 Registry 的定义和共享表彼此隔离。框架要在 fork 前创建并传递同一实例，不能让每个 Worker 首次访问时各建一张表。fork 后普通 PHP 对象属性是本地副本。单独启动的 CLI 通过 Bridge 访问运行中服务。
 
 ### 职责划分
 - **定义与登记。** 父进程用 `addProcess()` 收集自定义进程定义。首次挂载或整体启动时，运行方通过 `closeRegistration()` 关闭定义注册。子进程进入原生回调后才登记。Reporter 直接向内部 ProcessTable 提交采样和关闭通知。只有 ProcessTable 操作原生表。
 - **定义与登记。** `addProcess()` 绑定定义。子进程启动后才登记。Reporter 直接向内部 ProcessTable 提交采样和关闭通知。只有 ProcessTable 操作原生表。
-- **监管依赖。** `ProcessSupervisor` 从传入的 Registry 读取自定义进程定义。Registry 不持有监管器，不管理实际子进程，不记录运行模式。Server 模式无需创建 Supervisor。父进程回收后是否重新拉起，由业务通过 [退出回调](#supervisor-exit) 决定。
+- **监管依赖。** `ProcessSupervisor` 从传入的 Registry 取得定义和原生句柄。Registry 不持有监管器，不管理子进程，不记录运行模式。Server 模式无需创建 Supervisor。独立运行时，父进程根据[管理请求](#supervisor-control)和[退出回调](#supervisor-exit)决定是否再次启动。
 - **控制通道与业务 Pipe 独立。** 停止和重启由拥有控制权的一方执行，不要求每个子进程开启业务 Pipe。关闭 Pipe 不影响父进程按本地句柄回收。
 - **业务自行判断可服务状态。** 进程登记、持续采样都不能证明 Task 可以接单或 RPC 服务可用。接单、服务发布与排空由各业务组件管理。
 - **心跳由事件循环的使用方调度。** 自定义进程由 `AbstractProcess` 调度，原生 Worker 由宿主调度。Registry 与 Reporter 均不创建、保存或清理定时器。
@@ -180,7 +182,7 @@
 
 ## 4. 代码定义
 
-本章集中列出虚拟目录、依赖关系、拟定方法和调用示例。`public` 是调用入口，`protected` 是子类扩展点，`@internal` 仅用于包内协作。监管方法的归属已经确定，尚未定稿的签名与运行策略见[待定项](#待定项)。
+本章集中列出虚拟目录、依赖关系、拟定方法和调用示例。`public` 是调用入口，`protected` 是子类扩展点，`@internal` 仅用于包内协作。独立监管的公开契约见 [RFC 第 7 节](rfc.md#supervisor-api)，父进程的控制与回收流程见[第 8 节](#registry-runtime)。
 
 [目录与依赖](#dependencies) · [配置](#process-config) · [业务基类](#abstract-process) · [注册与查询](#process-registry) · [上报](#reporting) · [独立监管](#process-supervisor) · [进程异常](#process-exception) · [内部表](#internals) · [Socket](#socket-api) · [调用示例](#examples)
 
@@ -196,7 +198,7 @@ src/
 ├── ProcessConfig.php           单个进程的配置
 ├── ProcessRegistry.php         收集定义、挂载 Server、登记与查询
 ├── ProcessReporter.php         当前进程的上报句柄
-├── ProcessSupervisor.php       独立启动、回收、退出通知与停止
+├── ProcessSupervisor.php       整体和单独启动、回收、停止、强杀与重启
 ├── Exception/
 │   └── ProcessException.php    自定义进程身份、错误消息和原始异常
 ├── Internal/
@@ -213,7 +215,7 @@ src/
 | 业务进程 | `AbstractProcess`、`ProcessConfig` | 业务继承基类并在构造时传入一份配置 |
 | 主框架、Task 等组件 | `ProcessRegistry` | 主框架在 fork 前创建，同一实例通过 `attach($registry)` 传给各组件。独立应用可直接构造 |
 | `ProcessRegistry` | `AbstractProcess`、`Internal\ProcessTable`，挂载时需要 `Swoole\Server` | fork 前创建 ProcessTable。绑定自定义进程，校验登记来源，成功登记后创建 Reporter |
-| `ProcessSupervisor` | `ProcessRegistry`、`AbstractProcess`、`Swoole\Process` | 父进程注入 Registry，读取定义并复用句柄。回收后将定义和原生结果交给退出回调 |
+| `ProcessSupervisor` | `ProcessRegistry`、`AbstractProcess`、`Swoole\Process` | 专用父进程注入 Registry。复用原生句柄启动，以本地 PID 关系发送信号、回收和分发退出事件 |
 | `AbstractProcess` | `Swoole\Process`、`Event`、`Timer`、可选的 Registry 和 Reporter | `addProcess()` 关联 Registry，子进程启动后通过包内入口取得 Reporter |
 | 自定义子进程异常处理 | `Exception\ProcessException`、`AbstractProcess`、`Throwable` | 仅在 `onException()` 外层按需包装，从配置读取身份，构造时取得当前 PID |
 | `ProcessReporter` | `Internal\ProcessTable`、PID、时间和内存采样能力 | Registry 创建 Reporter 时传入表和本代身份。后续上报直接调用 ProcessTable |
@@ -420,7 +422,7 @@ final ProcessReporter
 
 ### 4.6 ProcessSupervisor
 
-专用父进程构造 Supervisor 时传入 Registry。构造不关闭注册、不启动子进程、不创建第二张表。`getRegistry()` 返回传入的同一实例。首次整体启动预检通过后调用 Registry 的 `closeRegistration()`，重新拉起已有定义时跳过该步骤。
+专用 CLI 父进程构造 Supervisor 时传入 Registry。`getRegistry()` 返回同一实例。构造不关闭注册、不启动子进程、不创建共享表或额外的管理进程，也不安装信号处理器。守护进程化由宿主负责。
 
 ```text
 ProcessSupervisor
@@ -428,22 +430,56 @@ ProcessSupervisor
   public getRegistry(): ProcessRegistry
   public onProcessExit(?callable $callback): self
 
+  public start(): void
+  public wait(bool $blocking = true): bool
+  public hasChildren(): bool
+  public run(): void
+
+  public startProcess(string $processId): int
+  public stop(string $processId): bool
+  public kill(string $processId): bool
+  public restart(string $processId): bool
+  public shutdown(): void
+
 退出回调
   (AbstractProcess $process, int $pid, int $code, int $signal): bool
 ```
 
-`onProcessExit()` 返回当前 Supervisor。后一次设置覆盖前一次，传 `null` 清除。父进程在回收后同步调用唯一的决策回调。`$process` 是原注册对象，`$pid`、`$code`、`$signal` 来自本次回收。`true` 请求再启动一次，`false` 或未注册不再启动。回调阻塞、抛错及再次启动失败的处理见[第 8.4 节](#supervisor-exit)。
+#### 运行入口与返回值
 
-Supervisor 从 `getProcessList()` 取得定义，通过 `getSwooleProcess()` 取得原生句柄。只管理自己启动且尚未回收的子进程，不从运行信息列表挑选 PID。示例见[独立监管](#example-i)。
-
-| 候选公开方法 | 预期职责 | 尚待确定 |
+| 方法 | 何时返回 | 调用方如何使用 |
 | --- | --- | --- |
-| `start()` | 发起启动 | 是否单独暴露、返回时机、部分启动失败 |
-| `wait()` | 等待与回收子进程 | 阻塞方式、退出条件 |
-| `run()` | 组合启动与监管 | 参数、等待与守护行为、返回值 |
-| `stop()`、`restart()`、`shutdown()` | 按逻辑 Key 停止、重启自己的子进程或整体关闭 | 参数、结果和超时语义 |
+| `start()` | 成功发起整批启动后返回，不等待子进程登记或就绪 | 只调用一次。随后由宿主驱动回收，见[示例 J](#example-j) |
+| `wait()` 或 `wait(true)` | 有子进程时阻塞等待一次。完成一次受管回收返回 `true`，集合为空或未取得结果返回 `false` | 每次最多处理一个。是否再次启动不改变成功回收的返回值 |
+| `wait(false)` | 非阻塞尝试一次，暂时没有退出结果时返回 `false` | 可在一次调度中连续回收，再根据 `hasChildren()` 决定是否继续调度 |
+| `hasChildren()` | 立即返回本地是否仍有待回收的子进程 | 已退出但尚未回收的子进程也计入。无需读表或探测 PID |
+| `run()` | 内部执行一次 `start()` 并持续阻塞回收，最后一个子进程回收且未再启动时正常返回 | 与手动 `start()` 二选一。见[示例 I](#example-i) |
 
-候选方法仅约定职责。`AbstractProcess::run($arg)` 仍是子进程入口，与监管父进程是否等待无关。
+`onProcessExit()` 返回当前 Supervisor。只保留一个同步回调，后一次设置覆盖前一次，传 `null` 清除。`$process` 是原定义，PID、退出码、信号来自本次回收。无管理请求时，只有回调明确返回 `true` 才再次启动。回收、异常及等待中断的处理见[第 8.4 节](#supervisor-exit)。
+
+#### 按 Key 管理与整体关闭
+
+| 方法 | 操作 | 成功结果 |
+| --- | --- | --- |
+| `startProcess($processId)` | 单独启动已注册且没有待回收子进程的定义 | 返回本次启动的新 PID |
+| `stop($processId)` | 发送 `SIGTERM`，请求协作停止 | 受理后返回 `true`，回收后不拉起 |
+| `kill($processId)` | 发送 `SIGKILL`，强制停止指定子进程 | 受理后返回 `true`，仍须回收，不拉起 |
+| `restart($processId)` | 记录重启意图并请求旧进程协作退出 | 受理后返回 `true`，回收后再启动一次 |
+| `shutdown()` | 取消重启，向仍需通知的受管子进程请求协作退出 | 发出通知后返回，宿主继续回收，可按需强杀指定目标 |
+
+停止、强杀、重启和整体关闭均不等待退出。`stop()`、`kill()`、`restart()` 对已知定义但无当前子进程时返回 `false`。按 Key 操作的错误分类、冲突和重复请求见[第 8.6 节](#supervisor-control)。`ProcessReporter::shutdown()` 仅停报，`ProcessSupervisor::shutdown()` 才发起整体关闭。
+
+#### 父进程本地数据
+
+| 数据 | 用途 |
+| --- | --- |
+| 监管父进程 PID | 首次整体启动通过预检并关闭注册后记录。控制、回收时与当前实际 PID 核对 |
+| Key 到子进程的索引 | 保存当前待回收的 PID、停止或重启意图，区分已发送的协作停止与强制停止 |
+| PID 到 Key 的索引 | 将原生退出结果关联到原定义。完成回收时同步移除两个索引中的旧关系 |
+| 正在处理退出决策的 Key | 回调期间防止同一 Key 被再次手动启动。无论正常返回或抛错，决策结束后都释放该限制 |
+| 退出回调与整体关闭标记 | 保存当前唯一回调，关闭后阻止任何新启动 |
+
+本地状态不复制配置、Reporter 或心跳数据，也不承担退出历史统计。进程定义和原生句柄来自 Registry。
 
 <a id="process-exception"></a>
 
@@ -472,9 +508,10 @@ RedisException: Connection refused
 
 | 发生位置 | 对调用方的行为 |
 | --- | --- |
-| 参数错误、字段超长、名称或分组缺失、Pipe 组合冲突、非正容量 | `InvalidArgumentException` |
-| 重复注册或登记、归属或来源冲突、注册关闭后追加定义、重复关闭注册、错误时机获取监听 | `LogicException` |
-| 原生句柄创建、Server 挂载、独立启动或表操作明确失败且没有原始异常 | `RuntimeException`。能定位到定义时在消息中写明操作、Key、类名和失败原因 |
+| 参数错误、字段超长、名称或分组缺失、Pipe 组合冲突、非正容量、管理请求指定未知 Key | `InvalidArgumentException` |
+| 重复注册或登记、归属或来源冲突、注册关闭后追加定义、重复关闭注册、错误时机获取监听、无监管权或违规启动 | `LogicException` |
+| 原生句柄创建、Server 挂载、独立启动、信号发送或表操作明确失败且没有原始异常 | `RuntimeException`。能定位到定义时在消息中写明操作、Key、类名和失败原因 |
+| `run()` 中阻塞等待未取得结果且本地仍有子进程 | `RuntimeException`。保留待回收关系，调用方决定如何继续监管 |
 | 底层调用直接抛出异常、父进程退出回调抛出异常 | 原对象向调用方传播，父进程不调用子进程钩子 |
 | 原生 Worker 的登记、心跳、停报 | 上述 PHP 异常或原始底层异常交给宿主，组件不包装 |
 
@@ -566,7 +603,7 @@ abstract AbstractTcpProcess extends AbstractProcess
 
 ### 4.10 调用示例与前置条件
 
-以下片段使用拟定接口，假设已加载 Composer 自动加载器。除明确引用另一示例外，各示例独立阅读。基础示例按常规流程接入。高级示例分别展示 Socket、原生句柄、Pipe 和父进程的退出策略。
+以下片段使用拟定接口，假设已加载 Composer 自动加载器。除明确引用另一示例外，各示例独立阅读。基础示例展示常规接入。高级示例分别展示 Socket、原生句柄、Pipe、独立监管与业务控制的退出策略。
 
 | 类别 | 示例 | 调用位置与前置条件 |
 | --- | --- | --- |
@@ -578,7 +615,9 @@ abstract AbstractTcpProcess extends AbstractProcess
 | 基础 | [F · 默认常驻](#example-f) | Server 启动前注册空入口进程 |
 | 高级 | [G · Socket 服务](#example-g) | 业务提供服务子类、Registry 及独占 Unix 路径。读取动态端口 |
 | 高级 | [H · 提前取得句柄与 Pipe 通信](#example-h) | 独立的 Server 示例，Worker 向已注册的自定义进程发送数据报 |
-| 高级 | [I · 独立监管](#example-i) | 专用父进程，按业务决定常驻消费者与导入任务是否再启动 |
+| 高级 | [I · 组合运行与退出策略](#example-i) | 专用父进程调用 `run()`，区分常驻消费者和一次性导入任务 |
+| 高级 | [J · 手动回收与单独启动](#example-j) | 专用父进程接管一个消费者，演示停止、恢复与显式重启 |
+| 高级 | [K · 非阻塞回收与强制停止](#example-k) | 宿主自行调度回收，按业务期限对指定 Key 发起强制停止 |
 
 #### 基础调用
 
@@ -904,12 +943,86 @@ $supervisor->onProcessExit(
         return true;
     }
 );
-$supervisor->run();  // 候选组合入口，签名与等待行为待定
+$supervisor->run();  // 内部执行一次 start()，随后阻塞回收至没有待回收的子进程
 ```
 
-`$mayRestart` 由父进程中的业务回调维护，仅为示例策略。组件没有内置次数限制。再次调用 `onProcessExit($callback)` 会覆盖回调。运行前改用 `$supervisor->onProcessExit(null)` 清除回调，效果与未设置相同，两个进程退出后都只回收。显式停止或整体关闭优先于回调返回值。实际应用由调用方捕获父进程异常并处理其余子进程。
+`$mayRestart` 由父进程中的业务回调维护，仅为示例策略。组件没有内置次数限制。再次调用 `onProcessExit($callback)` 会覆盖回调，传 `null` 清除。主动停止、强杀或整体关闭后，即使回调返回 `true` 也不再拉起。`run()` 不接管父进程信号，需要由宿主接收停机请求时见[示例 K](#example-k)。
 
 再次启动消费者时，原定义、原生句柄和 Pipe 保持不变，登记成功后代次递增。若消费者在登记前退出，回调仍能拿到实际 PID。`$supervisor->getRegistry()` 返回原有 Registry，观察者可调用 `getProcessInfoList()`，查询结果不参与监管。
+
+<a id="example-j"></a>
+
+##### 示例 J · 手动回收、恢复和显式重启
+
+专用父进程只注册了 `orders/0`，消费者可响应 SIGTERM 并完成清理。业务选择 `start()` 后自行等待，未设置自动拉起回调。以下演示正常路径，三个片段在同一父进程的不同业务时刻执行。
+
+```php
+use EasySwoole\Process\ProcessSupervisor;
+
+$supervisor = new ProcessSupervisor($registry);
+$supervisor->start();
+
+// 进入维护期，通知消费者停止
+$supervisor->stop('orders/0');
+if (!$supervisor->wait() && $supervisor->hasChildren()) {
+    throw new RuntimeException('尚未取得消费者的退出结果');
+}
+```
+
+此例只有一个子进程。回收完成后，定义仍在，原生句柄仍可用。多进程场景中 `wait()` 可能先回收到其他子进程，应通过退出回调中的 Key 识别目标。
+
+```php
+// 维护结束，恢复已经回收的定义
+$newPid = $supervisor->startProcess('orders/0');
+```
+
+`startProcess()` 直接返回新 PID。若该 Key 仍有进程在运行，应使用 `restart()` 请求换代。
+
+```php
+// 后续业务要求重新加载消费者
+$supervisor->restart('orders/0');
+if (!$supervisor->wait() && $supervisor->hasChildren()) {
+    throw new RuntimeException('旧进程仍待回收');
+}
+```
+
+显式重启在回收旧进程后完成一次启动，随后继续由宿主驱动 `wait()`。此时不能再调用 `run()` 或整体 `start()`。若多个进程首次启动时只成功了一部分，也可按 Key 用 `startProcess()` 补齐未启动的定义。
+
+<a id="example-k"></a>
+
+##### 示例 K · 宿主驱动非阻塞回收与关闭超时处理
+
+此例独立于示例 I、J。宿主已有调度机制和停机入口，专用父进程在允许 fork 的上下文中调用以下操作。业务负责计时、决定哪些 Key 已超时，以及处理抛出的异常。
+
+```php
+use EasySwoole\Process\ProcessSupervisor;
+
+$supervisor = new ProcessSupervisor($registry);
+$supervisor->start();
+
+$beginShutdown = static function () use ($supervisor): void {
+    $supervisor->shutdown();
+};
+
+$poll = static function (array $expiredIds = []) use ($supervisor): bool {
+    while ($supervisor->wait(false)) {
+        // 逐个处理本轮已退出的子进程
+    }
+    foreach ($expiredIds as $processId) {
+        $supervisor->kill($processId);
+    }
+    return $supervisor->hasChildren();
+};
+```
+
+| 宿主收到的事件 | 调用 | 含义 |
+| --- | --- | --- |
+| 常规调度 | `$poll()` | 本轮没有退出结果时结束轮询。本地仍有子进程时返回 `true` |
+| 整体停机请求 | `$beginShutdown()` | 禁止后续启动，向仍需通知的子进程发送 SIGTERM。继续调度回收 |
+| 业务判定 `orders/0` 超时 | `$poll(['orders/0'])` | 先回收已经退出的子进程。目标仍待回收时才对它请求强杀 |
+| 后续调度 | `$poll()` | 继续回收，包括被强杀的子进程。整体关闭期间返回 `false` 时结束监管 |
+
+`$expiredIds` 只在整体关闭期间传入，且只包含已注册的 Key。`kill()` 发送成功不会立即移除子进程。宿主按自己的调度节奏调用 `$poll`，避免在外层无间隔空转。
 
 <a id="single-table"></a>
 
@@ -1083,7 +1196,7 @@ Reporter 保存只有连续采样才能得到的延迟信息。调用方依据�
 
 ```text
 Server       attachToServer()   → 预检 → closeRegistration() → 逐个交给 Server
-Supervisor   首次整体启动        → 预检 → closeRegistration() → 逐个启动子进程
+Supervisor   start() 或 run()    → 预检 → closeRegistration() → 确认父进程 PID → 逐个启动
 ```
 
 Registry 通过唯一的私有标记 `$registrationClosed` 记录是否还能添加和交付定义。初值为 `false`。包内 `closeRegistration()` 首次调用将其设为 `true`，再次调用抛出 `LogicException`。没有重新开放注册的方法。该标记只在同一父进程的同一 Registry 实例内生效，不跨 fork 同步，也不表示进程已经启动成功。
@@ -1094,41 +1207,68 @@ Registry 通过唯一的私有标记 `$registrationClosed` 记录是否还能添
 | `addProcess()` | 校验并绑定 | `LogicException` |
 | 挂载 Server 或首次整体启动 Supervisor | 通过预检后关闭注册，再进行首个外部操作 | `LogicException`，禁止重复提交、混用运行方式或由第二个 Supervisor 接管 |
 | `registerCurrent()`、`registerProcess()`、查询及上报 | 按各自的登记和身份约束执行 | 约束不变 |
-| 回收后再次启动已有定义 | 尚未接管 | 由原运行方复用现有定义，不再次调用 `closeRegistration()` |
+| 单独启动或回收后重启已有定义 | 尚未接管，不能执行 | 仅由已接管的监管父进程操作，不再调用 `closeRegistration()` |
 
-**预检和失败边界。** 预检检查配置组合和定义归属，不统计共享表剩余容量。独立监管要求定义非空，Server 可挂载空集合。预检失败不关闭注册。预检成功并关闭注册后，即使第一次提交失败或仅部分启动成功，也不恢复开放状态。空集合成功挂载同样关闭注册。配置对象本身不冻结。
+**预检和失败边界。** 两个入口检查配置组合和定义归属，不预估共享表剩余容量。独立监管还检查运行环境并要求定义非空。Server 可挂载空集合。预检失败时注册仍开放。通过预检并关闭注册后，即使第一次提交失败、只启动部分进程或成功挂载空集合，都不重新开放。配置对象本身不冻结。
 
 **Server 挂载。** 顺序交付 A、B、C、D 时，A 返回编号 `0` 代表成功。C 返回 `false` 时抛出标明 C 身份的 `RuntimeException`，C 直接抛错则原样传播。两者均停止提交 D。A、B 可能已经生效，Registry 不记录已交付集合，不回滚、不重试。后续处置和业务就绪由宿主决定。参见 Swoole 6.2.4 的 [编号分配](https://github.com/swoole/swoole-src/blob/v6.2.4/src/server/master.cc#L1765-L1774)和 [addProcess 返回值](https://github.com/swoole/swoole-src/blob/v6.2.4/ext-src/swoole_server.cc#L2625-L2636)。
 
-**独立运行。** 每个 `start()` 成功取得 PID 后，父进程立即关联 Key、定义及本地句柄，无需等待登记或就绪。启动返回 `false` 时抛出带进程身份的 `RuntimeException`，直接抛错则原样传播。未创建子进程就没有退出事件。首次部分启动失败的返回及已启动进程处置仍待监管接口定稿。
+#### 独立启动与部分失败
+
+`ProcessSupervisor::start()` 在成功关闭注册后、首次启动前记录父进程 PID。按定义取得原生句柄并调用 `Swoole\Process::start()`。每取得一个新 PID，立即建立本地双向关联，无需等待登记、首拍或业务就绪。`run()` 使用同一条整体启动路径。
+
+假设按 A、B、C、D 启动，C 的原生启动失败。
+
+| 定义 | 失败时的本地关系 | 调用方捕获异常后的选择 |
+| --- | --- | --- |
+| A、B | 已有 PID，继续受管 | 继续 `wait()` 回收或用 `shutdown()` 请求关闭 |
+| C | 未创建子进程，不触发退出通知 | 条件恢复后调用 `startProcess('C')` |
+| D | 整批启动已中断，尚未尝试 | 需要时调用 `startProcess('D')` |
+
+不回滚 A、B，不重新开放注册，也不重复执行整批启动。首次和后续启动若只返回 `false`，抛出注明操作、Key 与类名的 `RuntimeException`。原生调用直接抛错则原样传播。即使首个启动失败，也只有已接管的父进程可以继续按 Key 启动。
+
+**每次 fork 都要满足运行环境要求。** 专用 CLI 父进程在协程外启动，避免使用会阻止后续 fork 的异步线程能力。原生 `start()` 和退出回调触发的再次拉起均受此限制。子进程是否启用协程仍由自身配置决定。Swoole 6.2.4 的 [swoole_fork()](https://github.com/swoole/swoole-src/blob/v6.2.4/src/core/base.cc#L289-L313) 遇到系统 fork 失败时可能在底层等待并重试。Supervisor 不额外实现启动重试，不承诺底层立即返回。
 
 <a id="supervisor-exit"></a>
 
-### 8.4 父进程回收与退出回调
+### 8.4 父进程等待、回收与退出决策
 
-独立运行使用专用父进程，父进程内只有一个回收执行方。[原生 Process::wait()](https://github.com/swoole/swoole-src/blob/v6.2.4/ext-src/swoole_process.cc#L358-L374) 可取得任意直接子进程的退出结果。应用不得让多个回收方竞争，也不应混入由其他组件独立回收的子进程。
+独立运行的专用父进程只安排一个回收执行方。[原生 Process::wait()](https://github.com/swoole/swoole-src/blob/v6.2.4/ext-src/swoole_process.cc#L358-L374) 使用 [waitpid(-1, …)](https://github.com/swoole/swoole-src/blob/v6.2.4/include/swoole_process_pool.h#L114-L118)，可能取得任意直接子进程的退出结果。不能混入由其他组件独立回收的子进程，宿主也不能在另一处同时执行原生回收。
 
-1. 父进程按回收结果中的 PID 找到自己启动的子进程，保留对应定义与本次退出信息，移除本次运行的本地关联。未知 PID 不用于控制或拉起任何定义。
-2. 父进程同步执行当前唯一的退出回调。后一次设置覆盖先前回调，传 `null` 清除。每次实际回收至多通知一次，传入原定义、已退出的 PID、退出码和信号。没有共享行、未执行 `run()` 或没有 `onShutDown()` 通知都不影响回收。
-3. 根据当前管理意图和回调结果决定是否再次启动。需要启动时，复用该定义的 `Swoole\Process` 调用 `start()`，成功后建立新的本地关联。不重新 `addProcess()`，不创建新的 Pipe，不复用上一代的 Reporter。
+#### 一次等待的边界
 
-| 回收场景 | 是否再次启动 |
+| 当前条件 | `wait()` / `wait(true)` | `wait(false)` | 对本地关系的影响 |
+| --- | --- | --- | --- |
+| 本地没有待回收的子进程 | 直接返回 `false` | 直接返回 `false` | 不调用原生等待 |
+| 子进程仍在运行 | 阻塞等待一次结果 | 暂无结果返回 `false` | 保留全部关系 |
+| 取得受管子进程退出结果 | 完成一次处理后返回 `true` | 同左 | 移除旧关联，若成功再启动则记录新 PID |
+| 原生等待被中断，未取得结果 | 返回 `false` | 返回 `false` | 保留关联，不能推断子进程已全部结束 |
+
+`wait()` 一次最多处理一个退出结果。未知 PID 不触发业务回调、不参与拉起，不修改已知关系。退出回调或重新启动抛错时直接传播异常，已完成的回收仍然有效。
+
+`run()` 调用一次 `start()`，随后在 `hasChildren()` 为真时阻塞执行 `wait()`。若最后一个子进程刚被重新拉起，新 PID 仍然受管，循环继续。若剩余集合为空，正常返回。阻塞等待未取得结果而集合仍非空时，`run()` 抛出 `RuntimeException` 交还控制权，既不丢弃关系也不持续空转。
+
+**父进程信号由宿主调度。** `run()` 不安装 SIGTERM、SIGCHLD 处理器，不驱动父进程的 Swoole 事件循环。阻塞等待期间不保证及时调度事件回调。要处理外部停机命令或业务计时，使用 `start()` 和宿主驱动的 `wait(false)`，见[示例 K](#example-k)。这不改变自定义子进程对 SIGTERM 的处理。
+
+#### 一次退出的处理顺序
+
+1. 从原生回收结果读取 PID、退出码和信号，按 PID 找到 Key 和原定义，保存本次管理意图。移除旧 PID 和 Key 的运行关联。不要从可能已被复用的原生句柄读取本次退出 PID。
+2. 当前 Key 进入退出决策阶段。若设有回调，父进程同步调用一次。自然退出、登记前退出、外部强杀、主动停止和整体关闭均适用。即使没有共享行或子进程没有执行 `onShutDown()`，通知规则也不变。
+3. 回调正常返回后重新检查整体关闭标记，再按下表决定是否拉起。回调执行期间若调用 `shutdown()`，已回收的目标也不能重新启动。
+4. 结束该 Key 的退出决策。需要再次启动时复用原定义、配置、Key、原生句柄和 Pipe，成功后才记录新 PID。新进程自己登记并取得新的 Reporter。回调或再次启动抛错时释放本次决策占用，不残留虚假的运行关系。
+
+| 决策条件，按优先级排列 | 结果 |
 | --- | --- |
-| 自然退出、异常退出、强杀或登记前退出 | 回调明确返回 `true` 才请求再启动一次。`false`、未注册或已清除回调均不再拉起，保留定义 |
-| 回调本身抛错 | 已完成的回收不撤销，不再拉起。原异常直接向调用方传播 |
-| 再次调用原生 `start()` 失败 | `false` 转为 `RuntimeException`，直接抛错则原样传播。不建立新关联、不产生新退出事件、不自动重试 |
-| Supervisor 主动停止该 Key | 仍通知已注册的回调，忽略再次启动的请求 |
-| 业务明确要求重启该 Key | 回收后按重启请求启动一次。回调正常返回时，不因返回值追加第二次启动 |
-| Supervisor 整体关闭 | 优先于所有重启请求，继续通知与回收，不启动新进程 |
-| Server 管理的进程或仅登记的原生 Worker | 由宿主负责，不进入 Supervisor 的退出回调 |
+| 回调抛错 | 不再启动，原异常交给调用方。已经回收的旧 PID 保持移除 |
+| 整体关闭、主动 `kill()` 或 `stop()` | 忽略回调的拉起请求，不再启动 |
+| 有效的显式 `restart()` | 启动一次。回调正常返回的 `true` 或 `false` 均不改变这次显式决定 |
+| 无管理意图，包括意外被外部发送 SIGKILL | 只有回调明确返回 `true` 才启动一次。未注册、已清除或返回 `false` 时保留定义，结束本次运行 |
 
-**业务决定是否拉起。** 退出码、信号、心跳、登记情况都不会自动触发重试。业务持续返回 `true` 时可能反复快速启动。组件不限制次数，不计算退避，不提供熔断。见[示例 I](#example-i)。
-
-**父进程由调用方处理异常。** 回调阻塞会推迟后续回收和监管操作，组件不额外创建协程。回调抛错或再次启动失败时，父进程不包装 `ProcessException`。调用方负责捕获异常并决定继续监管或安排剩余子进程退出与回收。组件不因单个失败替业务关闭其他进程，也不保证异常逃出父进程后仍能继续监管。
+**回调和失败由业务负责。** 退出码、信号、心跳和登记情况都不自动触发重试。同步回调阻塞会延迟其他子进程的回收。组件不新增协程、计时器、重试次数限制或退避策略。回调抛错或再次启动失败时，父进程不包装 `ProcessException`。调用方捕获异常后决定继续监管还是关闭并回收其他子进程。
 
 ### 8.5 管理使用本地子进程关系
 
-Supervisor 按逻辑 Key 管理自己启动且尚未回收的子进程。Registry 提供定义。运行信息只用于观测，不提供控制权，也不作为发送信号或回收的前提。
+控制与回收前核对监管权。尚未接管或当前实际 PID 与监管父进程 PID 不符时抛出 `LogicException`，避免 fork 后的对象副本控制兄弟进程。监管父进程只向本地尚未回收的正数 PID 发送信号。Registry 提供原定义与句柄，运行信息只用于观测。
 
 | `orders/0` 的阶段 | 监管父进程的本地信息 | Registry 的观测结果 |
 | --- | --- | --- |
@@ -1137,7 +1277,43 @@ Supervisor 按逻辑 Key 管理自己启动且尚未回收的子进程。Registr
 | 复用句柄启动 1002，尚未登记 | 已可停止及回收 1002 | 仍可能显示第 1 代，PID 1001 |
 | 1002 登记成功 | 仍管理 1002 | 第 2 代，PID 1002 |
 
-父进程不得仅凭原生对象残留的 PID 或表内 PID 发信号。回收后旧的本地关联立即失效，即使系统随后复用相同 PID 也应重新建立关联。Supervisor 不以共享表的 `processId + generation + pid` 核验管理目标。跨进程转交、远程控制、指定代次的请求及核验由主框架或宿主负责，Registry 不提供控制通道。
+回收后旧关联立即失效，即使系统复用相同 PID 也应重新建立关联。原生对象残留的 PID 和共享表中的 `processId + generation + pid` 都不授予控制权。跨进程转交、远程控制、指定代次的请求及核验由主框架或宿主负责。
+
+<a id="supervisor-control"></a>
+
+### 8.6 按 Key 管理与整体关闭
+
+#### 单独启动
+
+`startProcess($processId)` 适用于部分启动失败后的补齐、业务暂停后的恢复和由业务安排的延迟启动。成功时返回新 PID。未知定义抛出 `InvalidArgumentException`。以下情况抛出 `LogicException`，且不触发原生启动。
+
+- Supervisor 尚未接管，或当前进程没有监管权。
+- 旧进程仍待回收，包括已经发送 `SIGTERM` 或 `SIGKILL` 的情况。
+- 该 Key 正处于退出回调的决策阶段。要立即拉起应由回调返回 `true`，避免重复启动。
+- Supervisor 已进入整体关闭。
+
+#### 控制请求与优先级
+
+`stop()`、`kill()` 和 `restart()` 均只发起请求，不在方法内执行 `wait()`。未知定义抛出 `InvalidArgumentException`。已知定义但当前没有受管子进程时返回 `false`。返回 `true` 表示请求已受理，退出和重新启动仍由回收结果确认。
+
+同一子进程尚未回收时，以下表格描述已受理请求与新请求的组合。表内受理或保留相同请求均返回 `true`，无需重复发送已经送达的信号。
+
+| 当前意图 | `restart()` | `stop()` | `kill()` |
+| --- | --- | --- | --- |
+| 无 | 发 SIGTERM，回收后重启 | 发 SIGTERM，回收后停用 | 发 SIGKILL，回收后停用 |
+| 重启 | 保留重启 | 取消重启，不重复发 SIGTERM | 发 SIGKILL，取消重启 |
+| 协作停止 | 返回 `false` | 保留协作停止 | 发 SIGKILL，升级为强制停止 |
+| 强制停止 | 返回 `false` | 保留强制停止，不降级 | 保留强制停止 |
+
+整体关闭优先于表中任何启动意图。信号发送失败时保留待回收关系，不把失败的通知记为已送达。原生返回失败值时报告 `RuntimeException`，直接抛出的异常原样传播。
+
+#### 整体关闭与强制停止
+
+`shutdown()` 先设置整体关闭标记、取消所有待执行的重启，再向仍需通知的受管子进程发送 SIGTERM。已有 SIGTERM 通知无需重复发送，已强制停止的目标不降级。即使个别通知失败也继续尝试其余目标，最后报告首个错误。重复关闭可再次尝试尚未送达的目标。
+
+关闭阶段禁止新启动，不再受理重启。仍允许 `wait()`、`hasChildren()` 以及针对未回收目标的 `kill()`。`shutdown()` 不等待退出，不设置超时，也不自动发送 SIGKILL。业务决定何时强制停止。`kill()` 不保证子进程执行清理，但父进程仍须回收并通知已注册的退出回调。
+
+例如 `orders/0` 已请求重启并正在排空。此时业务要求停机，`shutdown()` 取消重启且不重复发送 SIGTERM。若业务期限已到，`kill('orders/0')` 发送 SIGKILL。只有 `wait()` 取得退出结果后才移除该 PID。即使回调返回 `true`，也不会启动下一代。
 
 <a id="socket-lifecycle"></a>
 
@@ -1230,22 +1406,23 @@ Supervisor 按逻辑 Key 管理自己启动且尚未回收的子进程。Registr
 | 身份与停报 | 实际 PID 与 Reporter 登记 PID 不符时不得写表。重复 `shutdown()` 安全，停报后 `heartBeat()` 返回 `false`。不依赖析构触发关闭 |
 | SIGKILL | 登记后强杀且没有继任者时保留最后 PID 和有效样本。重新拉起时覆盖同一行。验证可识别的残缺数据不用于控制 |
 | 连续换代 | 同一 Key 连续换代一万次仍只占一行，调用方可用两次代次差观察成功登记。更换 Registry 后不沿用旧基线 |
-| 挂载与独立运行 | 挂载后不等待 Server 启动，原生启动后不等待子进程就绪。原生调用失败与子进程后续异常分开处理。部分启动失败的处置留待定稿 |
-| 退出回调 | 正常退出、强杀、登记前退出均在回收后通知一次。重复设置仅执行最后一个回调。未设置、传 `null` 清除或返回 `false` 均不再拉起，`true` 仅启动一次 |
-| 监管异常 | 同步回调抛错原样传播，已回收的本地关联已移除。重新启动失败不产生新退出事件，不重试、不包装 `ProcessException`。验证调用方可捕获异常自行处置其他子进程 |
-| 管理操作 | 主动停止与整体关闭时，回调返回 `true` 也不拉起。显式重启只启动一次。Server 托管和原生 Worker 不进入本回调 |
-| 控制边界 | 表中无记录、旧 PID 尚在或 PID 被复用时，只管理自己启动且尚未回收的子进程。旧关联已移除，原句柄残留的 PID 不授予控制权 |
+| 挂载与部分启动 | 挂载不等 Server 启动，整体启动不等子进程登记或就绪。A、B 成功后 C 失败，D 尚未启动。A、B 仍可回收，C、D 可通过 `startProcess()` 分别启动。首个启动失败也不重新开放注册 |
+| 监管权与运行环境 | 子进程通过继承对象发起控制或等待应抛 `LogicException`。验证父进程每次拉起均在允许 fork 的环境中执行，不改变子进程协程配置 |
+| 单次回收 | 集合为空不阻塞。一次最多回收一个。多个同时退出时连续调用 `wait(false)` 可逐个处理。暂时无结果时 `wait(false)` 返回 `false`，`hasChildren()` 仍可为真 |
+| 组合运行与中断 | `run()` 只整体启动一次，最后一个进程重启后继续等待，全部回收后正常返回。阻塞等待中断且仍有子进程时报告 `RuntimeException`，保留关联。验证由宿主调度父进程信号时的非阻塞回收 |
+| 退出回调 | 登记前退出、自然退出、主动停止和外部强杀均在回收后通知一次。仅最后一次设置生效。无控制意图时只有 `true` 触发启动。回调内同 Key 手动启动被拒绝，回调内整体关闭后不得再启动 |
+| 监管异常 | 回调抛错原样传播，旧关联已移除，当前 Key 不再拉起。再次启动失败没有新退出事件，父进程不重试、不包装 `ProcessException`。调用方仍能处理其他子进程 |
+| 单独启动与无目标 | 未知 Key 抛 `InvalidArgumentException`。已知但无子进程时停止、强杀和重启均返回 `false`。仍待回收时拒绝单独启动。已回收后可按需启动，返回新 PID |
+| 管理优先级 | 按第 8.6 节逐项验证组合和幂等。显式重启与回调同时请求时只启动一次。停止取消重启，强杀可升级协作停止。主动强杀不拉起，外部强杀听从回调 |
+| 整体关闭 | 先取消重启，通知失败不影响其他目标，最后报告首个错误。重复关闭只重试未发送成功的通知。业务仍可主动强杀并继续回收，组件不自动升级 |
+| 控制边界 | 共享表缺失、残留旧 PID 或系统复用 PID 时只管理本地受管子进程。接收到未知 PID 不通知也不拉起。Server 托管和原生 Worker 不进入独立退出回调 |
 
 ## 待定项
 
+独立监管接口及行为按 [RFC 第 7 节](rfc.md#supervisor-api) 执行。运行时验证归入第 10 节，以下仅保留性能验证与交付范围。
+
 | 事项 | 建议与验证条件 |
 | --- | --- |
-| `ProcessSupervisor::start()` | 是否单独提供启动入口，何时返回，如何报告部分失败 |
-| `ProcessSupervisor::wait()` | 等待、回收及退出条件。原生 `Swoole\Process::wait()` 与 `Event::wait()` 各自语义不变 |
-| `ProcessSupervisor::run()` | 示例中的组合入口。是否提供等待、守护参数，如何返回运行结果 |
 | 心跳参数 | 接入 Registry 的自定义进程默认开启心跳。周期建议 1000 ms，需验证不同进程规模下的采样成本。告警阈值由调用方决定 |
 | 容量与性能验证 | 默认容量 2048。按不同规模验证内存开销、并发采样与全表查询耗时。容量由业务规划 |
-| 部分启动失败 | 独立运行中部分原生 `start()` 调用失败时，是否保留已启动的进程以及如何报告结果 |
-| 独立监管 | 整体关闭期限及与等待方式的配合。是否再次拉起按第 8.4 节执行 |
-| 管理接口 | `ProcessSupervisor::stop()`、`restart()`、`shutdown()` 的参数及返回值。远程请求与 Server 托管能力由宿主决定 |
 | 交付边界 | Socket 基类的发布批次根据服务进程验证结果确定 |
